@@ -6,6 +6,7 @@ import com.xjtu.toolbox.plugin.api.UiBadgeNode
 import com.xjtu.toolbox.plugin.api.UiBadgeTone
 import com.xjtu.toolbox.plugin.api.UiColumnNode
 import com.xjtu.toolbox.plugin.api.UiGridNode
+import com.xjtu.toolbox.plugin.api.UiIconButtonNode
 import com.xjtu.toolbox.plugin.api.UiIconNode
 import com.xjtu.toolbox.plugin.api.UiImageNode
 import com.xjtu.toolbox.plugin.api.UiKeyValueNode
@@ -25,29 +26,27 @@ internal class DisplayPage(private val ctx: PluginContext) : PluginPage() {
 
     override fun title(): String = "数据展示"
 
-    /** 宿主白名单里的全部 20 个名字，外加一个不认识的名字（渲染成灰色占位）。 */
-    private val icons = listOf(
-        "calendar" to "课表",
-        "grade" to "成绩",
-        "book" to "图书馆",
-        "card" to "校园卡",
-        "bell" to "通知",
-        "school" to "教务",
-        "exam" to "考试",
-        "task" to "作业",
-        "classroom" to "教室",
-        "seat" to "座位",
-        "canteen" to "食堂",
-        "bus" to "校车",
-        "doc" to "文档",
-        "download" to "下载",
-        "upload" to "上传",
-        "user" to "用户",
-        "time" to "时间",
-        "star" to "收藏",
-        "warning" to "警告",
-        "check" to "完成",
-        "not_in_list" to "未知",
+    /**
+     * 宿主白名单里的全部 68 个语义名，按用途分组；最后一组放一个不认识的名字。
+     * 名字是「语义名」，不是图标库的类名——宿主换图标集时插件不用改。
+     */
+    private val iconGroups: List<Pair<String, List<String>>> = listOf(
+        "校园 / 学习" to listOf(
+            "calendar", "grade", "book", "card", "bell", "school", "exam", "task",
+            "classroom", "seat", "canteen", "bus", "doc", "time", "star", "warning", "check",
+        ),
+        "通用操作" to listOf(
+            "refresh", "sync", "search", "filter", "settings", "info", "help", "add",
+            "edit", "delete", "close", "more", "share", "copy", "link", "open",
+            "download", "upload",
+        ),
+        "网络 / 账号" to listOf("wifi", "signal", "cloud", "lock", "key", "login", "logout", "user"),
+        "文件 / 媒体" to listOf("file", "folder", "save", "image", "camera", "video", "music"),
+        "时间 / 记录" to listOf("timer", "history"),
+        "交流 / 位置" to listOf("mail", "chat", "call", "group", "location", "map"),
+        "数据 / 钱" to listOf("money", "pay", "chart", "trend"),
+        "杂项" to listOf("error", "success", "bug", "tool", "code", "lightbulb"),
+        "不在名单里" to listOf("not_in_list"),
     )
 
     override fun render(): UiNode = UiColumnNode(
@@ -92,26 +91,47 @@ internal class DisplayPage(private val ctx: PluginContext) : PluginPage() {
                 UiImageNode(url = "https://picsum.photos/id/1025/900/420", heightDp = 140),
             ),
             section(
-                "图标（${icons.size} 个）",
-                "名字是宿主白名单里的语义名；不在名单里的画灰色占位（最后那个）",
+                "图标按钮",
+                "只有图标的圆形按钮：40dp 触控区、按下有涟漪；enabled = false 时变灰、点不动（读屏会报「不可用」）",
+                UiRowNode(
+                    spacingDp = 12,
+                    children = listOf(
+                        UiIconButtonNode("refresh", "icon_button", description = "刷新"),
+                        UiIconButtonNode("add", "icon_button", description = "新建"),
+                        UiIconButtonNode("delete", "icon_button", description = "删除"),
+                        UiIconButtonNode("refresh", "icon_button", enabled = false, description = "停用的刷新"),
+                        UiIconButtonNode("not_in_list", "icon_button", description = "名字不在白名单"),
+                    ),
+                ),
+            ),
+        ) + iconGroups.mapIndexed { index, (group, names) ->
+            section(
+                "图标 · $group（${names.size} 个）",
+                when {
+                    index == 0 -> "名字是宿主的语义名，不是图标库类名；白名单只增不减"
+                    group == "不在名单里" -> "不在名单里的画灰色占位，不崩也不会空白"
+                    else -> ""
+                },
                 UiGridNode(
-                    columns = 3,
-                    children = icons.map { (name, label) ->
+                    columns = 4,
+                    children = names.map { name ->
                         UiColumnNode(
                             spacingDp = 6,
                             children = listOf(
                                 UiIconNode(name),
-                                UiTextNode(label, style = UiTextStyle.Caption, secondary = true),
+                                UiTextNode(name, style = UiTextStyle.Caption, secondary = true),
                             ),
                         )
                     },
                 ),
-            ),
-            caption("完整名单见宿主 PluginUiRenderer.kt 里的 PluginIconSet。"),
-        ),
+            )
+        } + caption("完整名单见宿主的 docs/plugins.md，以及 wiki 的《插件 API 文档（v2）》。"),
     )
 
     override fun onAction(actionId: String, value: String?) {
-        if (actionId == "row_click") ctx.toast("列表项被点了")
+        when (actionId) {
+            "row_click" -> ctx.toast("列表项被点了")
+            "icon_button" -> ctx.toast("图标按钮被点了")
+        }
     }
 }

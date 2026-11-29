@@ -64,6 +64,8 @@ python3 package.py plugin/build/outputs/apk/debug/plugin-debug.apk
 | `UiButtonNode(label, actionId, style, enabled)` | 按钮，三种外观 Filled / Tonal / Plain |
 | `UiListItemNode(title, subtitle, trailing, actionId)` | 设置页那种行 |
 | `UiFieldNode(label, value, actionId, hint)` | 输入框，每改一个字回传整段文本 |
+| `UiIconNode(name, sizeDp)` | 图标，名字取自宿主白名单（只展示，点不了） |
+| `UiIconButtonNode(name, actionId, enabled, sizeDp, description)` | 图标按钮（圆形，带按压反馈），点了回传 `actionId`；`enabled = false` 时变灰 |
 | `UiImageNode(url, heightDp)` | 网络图片（宿主用 Coil 加载） |
 | `UiDividerNode()` | 分隔线 |
 | `UiSpacerNode(heightDp)` | 留白 |
