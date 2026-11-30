@@ -5,17 +5,17 @@ plugins {
 }
 
 android {
-    namespace = "top.dzhz.plugin.template"
+    namespace = "top.dzhz.plugin.grouptime"
     compileSdk {
         version = release(37) {
         }
     }
     defaultConfig {
-        applicationId = "top.dzhz.plugin.template"
+        applicationId = "top.dzhz.plugin.grouptime"
         minSdk = 31
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21

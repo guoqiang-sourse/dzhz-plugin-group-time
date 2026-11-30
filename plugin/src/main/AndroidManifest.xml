@@ -4,5 +4,5 @@
          所以这里不需要 Activity，只要一个能被解析、能验签名的 application 节点。 -->
     <application
         android:hasCode="true"
-        android:label="插件模板" />
+        android:label="小组约时间" />
 </manifest>

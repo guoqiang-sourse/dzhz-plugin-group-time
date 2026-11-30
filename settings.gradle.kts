@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "dzhz-plugin-template"
+rootProject.name = "dzhz-plugin-group-time"
 include(":plugin-api", ":plugin")

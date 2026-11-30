@@ -1,0 +1,442 @@
+package top.dzhz.plugin.grouptime
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import com.xjtu.toolbox.plugin.api.*
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.UUID
+
+class GroupTimePlugin : PluginEntry {
+    override fun create(context: PluginContext): Plugin = object : Plugin {
+        private val page = GroupPage(context)
+        override fun pages(): List<PluginPage> = listOf(page)
+        override fun tools(): List<PluginTool> = emptyList()
+    }
+}
+
+private enum class Tab(val label: String) { Vote("选时段"), Exchange("收集"), Results("结果") }
+
+private class GroupPage(private val context: PluginContext) : PluginPage() {
+    private val store by lazy { GroupStore(context.dataDir()) }
+    private var shelf = Shelf()
+    private val group get() = shelf.groups.firstOrNull { it.meeting.id == shelf.active }
+    private var tab = Tab.Vote
+    private var day = 0
+    private var name = ""
+    private var ranges = emptyList<TimeRange>()
+    private var fromDraft = ""
+    private var toDraft = ""
+    private var editingRange: TimeRange? = null
+    private var titleDraft = ""
+    private var startDraft = LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()
+    private var daysDraft = 7
+    private var code = ""
+    private var minimumMinutes = 60
+    private var resultPage = 0
+    private var storageError = false
+    private var pendingRemove: UUID? = null
+    private var pendingDelete: UUID? = null
+
+    override fun id() = "home"
+
+    override fun onStart() {
+        try {
+            shelf = store.read()
+            storageError = false
+            restoreBallot()
+        } catch (_: Exception) {
+            storageError = true
+        }
+        invalidate()
+    }
+
+    override fun render(): UiNode {
+        if (storageError) return UiEmptyNode("暂时打不开本地小组", "原有数据仍在，请退出页面后重试。")
+        val current = group ?: return lobby()
+        return full(column(
+            meetingHeader(current),
+            full(UiGridNode(3, Tab.entries.map { menu ->
+                button(menu.label, "tab:${menu.name}", if (menu == tab) UiButtonStyle.Filled else UiButtonStyle.Tonal)
+            })),
+            when (tab) {
+                Tab.Vote -> vote(current)
+                Tab.Exchange -> exchange(current)
+                Tab.Results -> results(current)
+            },
+        ))
+    }
+
+    private fun lobby() = full(column(
+        full(card(
+            UiRowNode(listOf(UiIconNode("calendar", 22), UiTextNode("小组约时间", UiTextStyle.Title, bold = true))),
+            caption("发出邀请，收齐大家的空闲时段，找一个都能到的时间。"),
+        )),
+        heading("发起小组"),
+        full(card(
+            UiFieldNode("小组名称", titleDraft, "title", "如课程展示彩排"),
+            UiFieldNode("起始日期", startDraft, "start", "YYYY-MM-DD"),
+            UiSelectNode("选择范围", daysDraft.toString(), listOf(3, 7, 14).map {
+                UiOption(it.toString(), "${it}天")
+            }, "days"),
+            button("发起约时间", "create"),
+        )),
+        heading("加入小组"),
+        full(card(
+            UiFieldNode("粘贴邀请", code, "code", "可直接粘贴整条邀请消息"),
+            button("加入小组", "join", UiButtonStyle.Tonal),
+        )),
+        if (shelf.groups.isEmpty()) caption("空闲时段只保存在本机。你可以把邀请或应答通过聊天发给组员。")
+        else full(card(*buildList {
+            add(heading("我的小组"))
+            shelf.groups.forEach { saved ->
+                val meeting = saved.meeting
+                add(UiListItemNode(meeting.title, dateRange(meeting), "${saved.ballots.size} 份应答", "open:${meeting.id}"))
+                if (pendingDelete == meeting.id) {
+                    add(caption("删除会清除此设备中的小组及应答。"))
+                    add(button("确认移除", "delete:${meeting.id}", UiButtonStyle.Tonal))
+                    add(button("取消", "cancelDelete", UiButtonStyle.Plain))
+                } else {
+                    add(UiTextNode("移除本机小组", UiTextStyle.Caption, actionId = "askDelete:${meeting.id}"))
+                }
+            }
+        }.toTypedArray())),
+    ))
+
+    private fun meetingHeader(group: Group): UiNode = full(card(
+        full(UiRowNode(listOf(
+            UiBadgeNode("${group.ballots.size} 份应答", UiBadgeTone.Accent),
+            UiWeightNode(1f, UiSpacerNode(0)),
+            UiTextNode("我的小组", UiTextStyle.Caption, actionId = "home"),
+        ))),
+        UiTextNode(group.meeting.title, UiTextStyle.Title, bold = true, maxLines = 2),
+        caption(dateRange(group.meeting)),
+    ))
+
+    private fun vote(group: Group): UiNode {
+        val date = group.meeting.start.plusDays(day.toLong())
+        val dayRanges = ranges.filter { it.day == day }
+        val dayDuration = dayRanges.sumOf { it.duration }
+        return full(column(
+            full(card(
+                UiFieldNode("你的昵称", name, "name", "组员认识的名字"),
+                full(UiRowNode(listOf(
+                    UiButtonNode("‹ 前一天", "previous", UiButtonStyle.Plain, enabled = day > 0),
+                    UiWeightNode(1f, full(UiColumnNode(listOf(
+                        UiTextNode(dateText(date), UiTextStyle.Body, bold = true),
+                        caption("第 ${day + 1}/${group.meeting.days} 天 · ${durationText(dayDuration)}"),
+                    ), 2, UiAlign.Center))),
+                    UiButtonNode("后一天 ›", "next", UiButtonStyle.Plain, enabled = day + 1 < group.meeting.days),
+                ), spacingDp = 3)),
+                full(UiGridNode(2, listOf(
+                    UiFieldNode("开始时间", fromDraft, "fromTime", "如 09:15"),
+                    UiFieldNode("结束时间", toDraft, "toTime", "如 11:30"),
+                ))),
+                button(if (editingRange == null) "添加时段" else "保存时段", "addRange", UiButtonStyle.Tonal),
+                if (editingRange != null) button("取消编辑", "clearRangeDraft", UiButtonStyle.Plain)
+                else caption("用 24 小时制填写。同一天可添加多段。"),
+                *dayRanges.map { range ->
+                    UiListItemNode(
+                        "${timeText(range.start)} – ${timeText(range.end)}",
+                        durationText(range.duration), "编辑", "editRange:${range.start}",
+                    )
+                }.toTypedArray(),
+                if (editingRange != null) button("移除这段时间", "removeRange", UiButtonStyle.Plain)
+                else UiSpacerNode(0),
+            )),
+            full(card(
+                UiKeyValueNode("你已选择", "${durationText(ranges.sumOf { it.duration })}"),
+                button("保存并复制应答", "save"),
+                caption("没有空也可以提交。修改后请把新应答发给组织者。"),
+            )),
+        ))
+    }
+
+    private fun exchange(group: Group): UiNode = full(column(
+        full(card(
+            heading("邀请组员"),
+            caption("把邀请发到群里。组员加入后勾选时段，再把应答发回来。"),
+            full(UiGridNode(2, listOf(button("复制邀请", "invite"), button("分享到…", "share", UiButtonStyle.Tonal)))),
+            if (group.ballots.any { it.member == group.ownMember }) {
+                button("复制我的应答", "copyReply", UiButtonStyle.Plain)
+            } else UiSpacerNode(0),
+        )),
+        full(card(
+            heading("收回应答"),
+            UiFieldNode("粘贴应答", code, "code", "可直接粘贴整条应答消息"),
+            button("添加到小组", "import"),
+            caption("重复提交会更新同一人的应答。"),
+        )),
+        full(card(*buildList {
+            add(heading("已收集 · ${group.ballots.size} 人"))
+            if (group.ballots.isEmpty()) add(caption("还没有人提交应答。"))
+            group.ballots.forEach { ballot ->
+                val own = ballot.member == group.ownMember
+                add(UiListItemNode(
+                    ballot.name + if (own) "（我）" else "",
+                    if (ballot.ranges.isEmpty()) "没有空闲" else "已选 ${durationText(ballot.ranges.sumOf { it.duration })}",
+                    if (own) "修改" else "移除",
+                    if (own) "tab:Vote" else "askRemove:${ballot.member}",
+                ))
+                if (pendingRemove == ballot.member) {
+                    add(button("确认移除这份应答", "remove:${ballot.member}", UiButtonStyle.Tonal))
+                    add(button("取消", "cancelRemove", UiButtonStyle.Plain))
+                }
+            }
+            if (group.ballots.size >= 2) add(button("看共同空闲", "tab:Results"))
+        }.toTypedArray())),
+    ))
+
+    private fun results(group: Group): UiNode {
+        if (group.ballots.size < 2) return full(card(
+            heading("等大家回复"),
+            caption("收到两份应答后，这里会列出可以一起开会的时段。"),
+            button("去收集应答", "tab:Exchange", UiButtonStyle.Tonal),
+        ))
+        val matches = availability(group, minimumMinutes)
+        val shared = matches.unanimous.isNotEmpty()
+        val candidates = if (shared) matches.unanimous else matches.bestPartial
+        val count = group.ballots.size
+        val headline = when {
+            shared -> "全员可用"
+            candidates.isNotEmpty() -> "最多 ${candidates.first().count} 人可用"
+            else -> "暂时约不上"
+        }
+        val pageSize = 5
+        val pages = ((candidates.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+        val page = resultPage.coerceIn(0, pages - 1)
+        return full(column(
+            full(card(
+                UiBadgeNode("按已回复的 $count 人统计", UiBadgeTone.Accent),
+                UiTextNode(headline, UiTextStyle.Title, bold = true, color = if (shared) UiTextColor.Success else UiTextColor.Default),
+                UiSelectNode("至少连续", minimumMinutes.toString(), meetingLengths.map {
+                    UiOption(it.toString(), durationText(it))
+                }, "minimum"),
+                caption(if (shared) "有 ${candidates.size} 段共同空闲，较长的排在前面。"
+                    else if (candidates.isEmpty()) "没有达到这个时长的连续空闲。可缩短时长，或邀请组员更新应答。"
+                    else "没有全员都空闲的时段。下面列出同一批人可以连续参加的时间。"),
+            )),
+            *candidates.drop(page * pageSize).take(pageSize).map { window -> full(card(
+                UiBadgeNode(dateText(group.meeting.start.plusDays(window.day.toLong()))),
+                UiTextNode("${timeText(window.fromMinute)} – ${timeText(window.toMinute)}", UiTextStyle.Title, bold = true),
+                UiProgressNode(window.count.toFloat() / count, "${window.count}/$count 人"),
+                if (window.count == count) caption("所有已回复的成员可参加")
+                else caption("可参加：${window.available.joinToString("、") { it.name }}"),
+                button("复制这个时间", "result:${window.day}:${window.fromMinute}:${window.toMinute}", UiButtonStyle.Tonal),
+            )) }.toTypedArray(),
+            if (pages > 1) full(UiGridNode(2, listOf(
+                button("‹ 上一页", "resultPage:${page - 1}", UiButtonStyle.Plain, page > 0),
+                button("下一页 ›", "resultPage:${page + 1}", UiButtonStyle.Plain, page + 1 < pages),
+            ))) else UiSpacerNode(0),
+        ))
+    }
+
+    override fun onAction(actionId: String, value: String?) {
+        try {
+            val current = group
+            when {
+                actionId == "name" -> name = value.orEmpty().take(MAX_NAME)
+                actionId == "fromTime" -> fromDraft = value.orEmpty().take(8)
+                actionId == "toTime" -> toDraft = value.orEmpty().take(8)
+                actionId == "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
+                actionId == "start" -> startDraft = value.orEmpty().take(10)
+                actionId == "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
+                actionId == "code" -> code = value.orEmpty().take(4097)
+                actionId == "create" -> {
+                    require(titleDraft.isNotBlank()) { "请输入小组名称。" }
+                    val start = runCatching { LocalDate.parse(startDraft) }.getOrElse {
+                        throw IllegalArgumentException("日期格式应为 YYYY-MM-DD。")
+                    }
+                    require(start.year in 2000..2100) { "请填写 2000 至 2100 年之间的日期。" }
+                    open(Meeting(UUID.randomUUID(), titleDraft.trim(), start, daysDraft), Tab.Exchange)
+                }
+                actionId == "join" -> open(decodeCode(invite = true) { Sharing.readInvite(it) }, Tab.Vote)
+                actionId.startsWith("open:") -> shelf.groups.firstOrNull { it.meeting.id.toString() == actionId.substringAfter(':') }
+                    ?.let { open(it.meeting, Tab.Vote) }
+                actionId.startsWith("askDelete:") -> pendingDelete = UUID.fromString(actionId.substringAfter(':'))
+                actionId == "cancelDelete" -> pendingDelete = null
+                actionId.startsWith("delete:") -> {
+                    val id = UUID.fromString(actionId.substringAfter(':'))
+                    if (id == pendingDelete) saveShelf(shelf.copy(groups = shelf.groups.filterNot { it.meeting.id == id }))
+                    pendingDelete = null
+                }
+                current == null -> return
+                actionId == "home" -> {
+                    saveShelf(shelf.copy(active = null))
+                    code = ""
+                    pendingDelete = null
+                }
+                actionId.startsWith("tab:") -> {
+                    tab = Tab.valueOf(actionId.substringAfter(':'))
+                    code = ""
+                    pendingRemove = null
+                }
+                actionId == "previous" || actionId == "next" -> {
+                    applyPendingRange()
+                    val delta = if (actionId == "previous") -1 else 1
+                    day = (day + delta).coerceIn(0, current.meeting.days - 1)
+                }
+                actionId == "addRange" -> applyPendingRange(required = true)
+                actionId.startsWith("editRange:") -> {
+                    val start = actionId.substringAfter(':').toInt()
+                    applyPendingRange()
+                    ranges.firstOrNull { it.day == day && it.start == start }?.let {
+                        editingRange = it
+                        fromDraft = timeText(it.start)
+                        toDraft = timeText(it.end)
+                    }
+                }
+                actionId == "clearRangeDraft" -> clearRangeDraft()
+                actionId == "removeRange" -> {
+                    ranges = ranges.filterNot { it == editingRange }
+                    clearRangeDraft()
+                }
+                actionId == "invite" -> copy(inviteText(current.meeting), "已复制邀请")
+                actionId == "share" -> shareInvite(current.meeting)
+                actionId == "copyReply" -> current.ballots.firstOrNull { it.member == current.ownMember }
+                    ?.let { copy(replyText(current.meeting, it), "已复制应答") }
+                actionId == "save" -> {
+                    val cleanName = name.trim()
+                    require(cleanName.isNotEmpty()) { "请填一个昵称。" }
+                    applyPendingRange()
+                    val ballot = Ballot(current.meeting.id, current.ownMember, cleanName, ranges)
+                    saveGroup(current.put(ballot))
+                    copy(replyText(current.meeting, ballot), "已保存并复制应答")
+                    tab = Tab.Exchange
+                }
+                actionId == "import" -> {
+                    val ballot = decodeCode(invite = false) { Sharing.readReply(it) }
+                    saveGroup(current.put(ballot))
+                    if (ballot.member == current.ownMember) restoreBallot()
+                    code = ""
+                    resultPage = 0
+                    context.toast("已收录 ${ballot.name} 的应答")
+                }
+                actionId.startsWith("askRemove:") -> pendingRemove = UUID.fromString(actionId.substringAfter(':'))
+                actionId == "cancelRemove" -> pendingRemove = null
+                actionId.startsWith("remove:") -> {
+                    val id = UUID.fromString(actionId.substringAfter(':'))
+                    if (id == pendingRemove && id != current.ownMember) {
+                        saveGroup(current.copy(ballots = current.ballots.filterNot { it.member == id }))
+                        resultPage = 0
+                    }
+                    pendingRemove = null
+                }
+                actionId == "minimum" -> {
+                    minimumMinutes = value?.toIntOrNull()?.takeIf { it in meetingLengths } ?: 60
+                    resultPage = 0
+                }
+                actionId.startsWith("resultPage:") -> resultPage = actionId.substringAfter(':').toInt().coerceAtLeast(0)
+                actionId.startsWith("result:") -> {
+                    val time = actionId.split(':').drop(1).map(String::toInt)
+                    val date = current.meeting.start.plusDays(time[0].toLong())
+                    copy("「${current.meeting.title}」${dateText(date)} ${timeText(time[1])}–${timeText(time[2])}（北京时间）", "已复制时间")
+                }
+            }
+        } catch (error: IllegalArgumentException) {
+            context.toast(error.message ?: "请检查填写内容")
+        } catch (_: Exception) {
+            context.toast("操作未完成，请重试")
+        }
+        invalidate()
+    }
+
+    private fun open(meeting: Meeting, nextTab: Tab) {
+        val existing = shelf.groups.firstOrNull { it.meeting.id == meeting.id }
+        require(existing == null || existing.meeting == meeting) { "邀请与本机已有的小组不一致。" }
+        require(existing != null || shelf.groups.size < MAX_MEETINGS) { "本机小组已满，请先移除一个旧小组。" }
+        val groups = if (existing == null) shelf.groups + Group(meeting, UUID.randomUUID()) else shelf.groups
+        saveShelf(Shelf(groups, meeting.id))
+        restoreBallot()
+        tab = nextTab
+        day = 0
+        code = ""
+        minimumMinutes = 60
+        resultPage = 0
+        pendingRemove = null
+        pendingDelete = null
+    }
+
+    private fun saveShelf(next: Shelf) {
+        store.write(next)
+        shelf = next
+    }
+
+    private fun saveGroup(next: Group) =
+        saveShelf(shelf.copy(groups = shelf.groups.map { if (it.meeting.id == next.meeting.id) next else it }))
+
+    private fun restoreBallot() {
+        val current = group
+        val ballot = current?.ballots?.firstOrNull { it.member == current.ownMember }
+        name = ballot?.name.orEmpty()
+        ranges = ballot?.ranges.orEmpty()
+        clearRangeDraft()
+    }
+
+    private fun applyPendingRange(required: Boolean = false) {
+        if (!required && fromDraft.isBlank() && toDraft.isBlank() && editingRange == null) return
+        require(fromDraft.isNotBlank() && toDraft.isNotBlank()) { "请填完整的起止时间。" }
+        val range = TimeRange(day, parseTime(fromDraft), parseTime(toDraft))
+        val updated = normalize(ranges.filterNot { it == editingRange } + range)
+        require(updated.count { it.day == day } <= MAX_RANGES_PER_DAY) {
+            "一天最多填写 ${MAX_RANGES_PER_DAY} 段不相连的时间。"
+        }
+        ranges = updated
+        clearRangeDraft()
+    }
+
+    private fun clearRangeDraft() {
+        fromDraft = ""
+        toDraft = ""
+        editingRange = null
+    }
+
+    private fun <T> decodeCode(invite: Boolean, decode: (String) -> T): T = try {
+        decode(code)
+    } catch (error: Exception) {
+        val fallback = if (invite) "邀请" else "应答"
+        throw IllegalArgumentException("${fallback}代码无效或不完整，请重新复制。", error)
+    }
+
+    private fun inviteText(meeting: Meeting) =
+        "来参加「${meeting.title}」· ${dateRange(meeting)}\n在岱宗盒子打开「小组约时间」，粘贴这条消息加入。\n${Sharing.invite(meeting)}"
+
+    private fun replyText(meeting: Meeting, ballot: Ballot) =
+        "「${meeting.title}」· ${ballot.name} 的应答\n${Sharing.reply(ballot)}"
+
+    private fun copy(text: String, message: String) {
+        val clipboard = context.applicationContext.getSystemService(ClipboardManager::class.java)
+            ?: throw IllegalStateException("没有剪贴板服务")
+        clipboard.setPrimaryClip(ClipData.newPlainText("小组约时间", text))
+        context.toast(message)
+    }
+
+    private fun shareInvite(meeting: Meeting) {
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, inviteText(meeting))
+        val chooser = Intent.createChooser(send, "发送小组邀请").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.applicationContext.startActivity(chooser)
+    }
+}
+
+private val meetingLengths = listOf(15, 30, 45, 60, 90, 120, 180)
+
+private fun durationText(minutes: Int): String {
+    val hours = minutes / 60
+    val remaining = minutes % 60
+    return when {
+        hours == 0 -> "$remaining 分钟"
+        remaining == 0 -> "$hours 小时"
+        else -> "$hours 小时 $remaining 分钟"
+    }
+}
+
+private fun dateRange(meeting: Meeting) =
+    "${dateText(meeting.start)} – ${dateText(meeting.end)} · 北京时间"
+private fun full(child: UiNode) = UiFillWidthNode(child)
+private fun heading(text: String) = UiTextNode(text, UiTextStyle.Section, bold = true)
+private fun caption(text: String) = UiTextNode(text, UiTextStyle.Caption, secondary = true)
+private fun column(vararg children: UiNode) = UiColumnNode(children.toList(), spacingDp = 14)
+private fun card(vararg children: UiNode) = UiCardNode(UiColumnNode(children.toList(), spacingDp = 10), paddingDp = 16)
+private fun button(label: String, action: String, style: UiButtonStyle = UiButtonStyle.Filled, enabled: Boolean = true) =
+    UiButtonNode(label, action, style, enabled, fillWidth = true)
