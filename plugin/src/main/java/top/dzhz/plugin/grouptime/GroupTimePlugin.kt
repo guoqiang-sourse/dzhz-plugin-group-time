@@ -108,7 +108,8 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         full(UiRowNode(listOf(
             UiBadgeNode("${group.ballots.size} 份应答", UiBadgeTone.Accent),
             UiWeightNode(1f, UiSpacerNode(0)),
-            UiTextNode("我的小组", UiTextStyle.Caption, actionId = "home"),
+            if (group.ballots.isEmpty()) UiButtonNode("取消并返回首页", "home", UiButtonStyle.Plain)
+            else UiTextNode("我的小组", UiTextStyle.Caption, actionId = "home"),
         ))),
         UiTextNode(group.meeting.title, UiTextStyle.Title, bold = true, maxLines = 2),
         caption(dateRange(group.meeting)),
@@ -264,7 +265,9 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 current == null -> return
                 actionId == "home" -> {
                     saveShelf(shelf.copy(active = null))
+                    restoreBallot()
                     code = ""
+                    pendingRemove = null
                     pendingDelete = null
                 }
                 actionId.startsWith("tab:") -> {
