@@ -34,4 +34,6 @@ python3 package.py plugin/build/outputs/apk/debug/plugin-debug.apk
 
 更新时沿用原签名私钥，递增 `versionCode`。
 
+推送到 `main` 或提交 PR 后，GitHub Actions 会上传临时签名的测试包。正式发版时，将原签名私钥配置为仓库 Secret `PLUGIN_SIGNING_KEY`，在默认分支手动运行「Build plugin package」，并填写与 `plugin.manifest.json` 一致的版本号。版本留空时只上传测试包。
+
 作者 [guoqiang-sourse](https://github.com/guoqiang-sourse) · 基于 [岱宗盒子插件模板](https://github.com/xjtu-dzhz/dzhz-plugin-template) · [GPL-3.0](LICENSE)
