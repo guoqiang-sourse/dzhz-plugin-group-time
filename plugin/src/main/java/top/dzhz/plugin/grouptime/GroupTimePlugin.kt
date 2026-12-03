@@ -118,7 +118,12 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 Tab.Vote -> vote(current)
                 Tab.Exchange -> if (current.online == null) exchange(current) else onlineExchange(current)
                 Tab.Results -> if (current.online == null) results(current)
-                    else full(column(syncControls(), results(current)))
+                    else full(column(
+                        syncControls(),
+                        current.sentNotice?.let { full(card(heading("最近发送的会议时间"), caption(noticeTimeText(current.meeting, it)))) }
+                            ?: UiSpacerNode(0),
+                        results(current),
+                    ))
             },
         ))
     }
@@ -418,8 +423,11 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         if (notice == null && group.ballots.none { it.member == group.ownMember }) return UiSpacerNode(0)
         return full(card(
             heading("组长通知"),
-            if (notice == null) caption("还没有发给你的会议时间。")
-            else UiTextNode(noticeTimeText(group.meeting, notice), UiTextStyle.Title, bold = true),
+            when {
+                notice != null -> UiTextNode(noticeTimeText(group.meeting, notice), UiTextStyle.Title, bold = true)
+                syncBusy -> caption("正在查收会议通知…")
+                else -> caption("还没有发给你的会议时间。")
+            },
             button("刷新通知", "notice:refresh", UiButtonStyle.Plain, !syncBusy),
         ))
     }
@@ -707,7 +715,9 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         val id = group.meeting.id
         sync({ OnlineApi.sendNotice(id, draft.time, recipients, access, OrganizerKeys.privateKey(id)) }) {
             clearNoticeDraft()
-            context.toast("已向 ${recipients.size} 位成员发送通知")
+            val saved = runCatching { saveGroup(group.copy(sentNotice = draft.time)) }.isSuccess
+            context.toast(if (saved) "已向 ${recipients.size} 位成员发送通知"
+                else "通知已发出，本机未能保存发送记录。")
         }
     }
 

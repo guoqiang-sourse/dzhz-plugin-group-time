@@ -40,6 +40,7 @@ internal data class Group(
     val ownMember: UUID,
     val ballots: List<Ballot> = emptyList(),
     val online: OnlineAccess? = null,
+    val sentNotice: TimeRange? = null,
 ) {
     fun put(ballot: Ballot): Group {
         require(ballot.meeting == meeting.id) { "这份应答码属于另一个小组。" }
