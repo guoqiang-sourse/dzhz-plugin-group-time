@@ -10,6 +10,11 @@ on:
         description: '留空只构建；发版或补同步时填写版本号（如 1.2.0）'
         required: false
         type: string
+      prerelease:
+        description: '仅发布 GitHub 预览版，跳过岱宗社区同步'
+        required: false
+        type: boolean
+        default: false
       discussion_only:
         description: '只补同步已有 Release 到岱宗社区'
         required: false
@@ -34,11 +39,17 @@ jobs:
         id: version
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           python3 -B -m unittest discover -s scripts
-          if [[ -n "$RELEASE_VERSION" && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo '::error::请在默认分支上发版。'
+          if [[ "$PRERELEASE" == 'true' ]]; then
+            if [[ -z "$RELEASE_VERSION" || "$GITHUB_REF" != "refs/heads/release-preview/v$RELEASE_VERSION" ]]; then
+              echo '::error::预览发版需要填写版本号，并选择对应的 release-preview/v版本号 分支。'
+              exit 1
+            fi
+          elif [[ -n "$RELEASE_VERSION" && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo '::error::请在默认分支上发正式版。'
             exit 1
           fi
           version=$(python3 scripts/release_metadata.py --requested-version "$RELEASE_VERSION")
@@ -108,6 +119,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           previous_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           previous_manifest="$RUNNER_TEMP/previous-plugin.manifest.json"
@@ -127,13 +139,19 @@ jobs:
           fi
           asset="dist/top.dzhz.plugin.grouptime-$VERSION.zip"
           mv dist/plugin.zip "$asset"
-          gh release create "$tag" "$asset" --target "$GITHUB_SHA" \
-            --title "小组约时间 $tag" \
+          release_flags=()
+          title="小组约时间 $tag"
+          if [[ "$PRERELEASE" == 'true' ]]; then
+            release_flags+=(--prerelease --latest=false)
+            title="$title（姓名填充预览版）"
+          fi
+          gh release create "$tag" "$asset" --target "$GITHUB_SHA" "${release_flags[@]}" \
+            --title "$title" \
             --notes-file "$notes"
 
   discussion:
     if: >-
-      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease &&
           (inputs.discussion_only || (needs.release.result == 'success' && vars.DZHZ_DISCUSSION_URL != '')) }}
     needs: release
     runs-on: ubuntu-latest
