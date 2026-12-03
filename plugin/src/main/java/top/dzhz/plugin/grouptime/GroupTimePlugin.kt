@@ -21,6 +21,13 @@ class GroupTimePlugin : PluginEntry {
 
 private enum class Tab(val label: String) { Vote("选时段"), Exchange("收集"), Results("结果") }
 
+private enum class TimePicker(val label: String, val end: Boolean, val hour: Boolean) {
+    StartHour("开始时间 · 小时", end = false, hour = true),
+    StartMinute("开始时间 · 分钟", end = false, hour = false),
+    EndHour("结束时间 · 小时", end = true, hour = true),
+    EndMinute("结束时间 · 分钟", end = true, hour = false),
+}
+
 private class GroupPage(private val context: PluginContext) : PluginPage() {
     private val store by lazy { GroupStore(context.dataDir()) }
     private var shelf = Shelf()
@@ -29,8 +36,10 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private var day = 0
     private var name = ""
     private var ranges = emptyList<TimeRange>()
-    private var fromDraft = ""
-    private var toDraft = ""
+    private var fromDraft: Int? = null
+    private var toDraft: Int? = null
+    private var timePicker: TimePicker? = null
+    private var minuteGroup = 0
     private var editingRange: TimeRange? = null
     private var titleDraft = ""
     private var startDraft = LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()
@@ -181,8 +190,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         full(UiRowNode(listOf(
             UiBadgeNode("${group.ballots.size} 份应答", UiBadgeTone.Accent),
             UiWeightNode(1f, UiSpacerNode(0)),
-            if (group.ballots.isEmpty()) UiButtonNode("取消并返回首页", "home", UiButtonStyle.Plain)
-            else UiTextNode("我的小组", UiTextStyle.Caption, actionId = "home"),
+            UiIconButtonNode("close", "home", enabled = !syncBusy, description = "返回小组首页"),
         ))),
         UiTextNode(group.meeting.title, UiTextStyle.Title, bold = true, maxLines = 2),
         caption(dateRange(group.meeting)),
@@ -204,13 +212,15 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                     ), 2, UiAlign.Center))),
                     UiButtonNode("后一天 ›", "next", UiButtonStyle.Plain, enabled = day + 1 < group.meeting.days),
                 ), spacingDp = 3)),
-                full(UiGridNode(2, listOf(
-                    UiFieldNode("开始时间", fromDraft, "fromTime", "如 09:15"),
-                    UiFieldNode("结束时间", toDraft, "toTime", "如 11:30"),
-                ))),
+                timeSelection("开始时间", fromDraft, TimePicker.StartHour, TimePicker.StartMinute),
+                timeSelection("结束时间", toDraft, TimePicker.EndHour, TimePicker.EndMinute),
+                timePicker?.let(::timeOptions) ?: UiSpacerNode(0),
                 button(if (editingRange == null) "添加时段" else "保存时段", "addRange", UiButtonStyle.Tonal),
-                if (editingRange != null) button("取消编辑", "clearRangeDraft", UiButtonStyle.Plain)
-                else caption("用 24 小时制填写。同一天可添加多段。"),
+                when {
+                    editingRange != null -> button("取消编辑", "clearRangeDraft", UiButtonStyle.Plain)
+                    fromDraft != null || toDraft != null -> button("清空本次选择", "clearRangeDraft", UiButtonStyle.Plain)
+                    else -> caption("可为同一天添加多个时段。")
+                },
                 *dayRanges.map { range ->
                     UiListItemNode(
                         "${timeText(range.start)} – ${timeText(range.end)}",
@@ -263,6 +273,42 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             if (group.ballots.size >= 2) add(button("看共同空闲", "tab:Results"))
         }.toTypedArray())),
     ))
+
+    private fun timeSelection(label: String, value: Int?, hours: TimePicker, minutes: TimePicker): UiNode =
+        full(UiColumnNode(listOf(
+            caption(label),
+            full(UiRowNode(listOf(
+                UiWeightNode(1f, button(
+                    value?.let { "${twoDigits(it / 60)} 时" } ?: "选小时", "pickTime:${hours.name}",
+                    if (timePicker == hours) UiButtonStyle.Filled else UiButtonStyle.Tonal,
+                )),
+                UiTextNode(":", UiTextStyle.Body),
+                UiWeightNode(1f, button(
+                    value?.let { "${twoDigits(it % 60)} 分" } ?: "选分钟", "pickTime:${minutes.name}",
+                    if (timePicker == minutes) UiButtonStyle.Filled else UiButtonStyle.Tonal,
+                    enabled = value != null && value < MINUTES_PER_DAY,
+                )),
+            ))),
+        ), spacingDp = 4))
+
+    private fun timeOptions(picker: TimePicker): UiNode {
+        val value = timeDraft(picker)
+        val selected = if (picker.hour) value?.div(60) else value?.rem(60)
+        val choices = if (picker.hour) 0..(if (picker.end) 24 else 23)
+            else minuteGroup * 10 until (minuteGroup + 1) * 10
+        return full(UiColumnNode(listOf(
+            heading(picker.label),
+            if (picker.hour) UiSpacerNode(0) else UiSelectNode(
+                "分钟范围", minuteGroup.toString(), (0..5).map {
+                    UiOption(it.toString(), "${twoDigits(it * 10)}–${twoDigits(it * 10 + 9)} 分")
+                }, "minuteGroup",
+            ),
+            full(UiGridNode(4, choices.map {
+                button(twoDigits(it), "setTime:$it", if (it == selected) UiButtonStyle.Filled else UiButtonStyle.Tonal)
+            })),
+            button("收起", "closeTimePicker", UiButtonStyle.Plain),
+        ), spacingDp = 6))
+    }
 
     private fun onlineExchange(group: Group): UiNode = full(column(
         full(card(
@@ -412,6 +458,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     }
 
     private fun handleGroupAction(current: Group, actionId: String, value: String?) {
+        if (handleTimePickerAction(actionId, value)) return
         when {
             actionId == "home" -> {
                 saveShelf(shelf.copy(active = null))
@@ -436,6 +483,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             }
             actionId == "previous" || actionId == "next" -> {
                 applyPendingRange()
+                timePicker = null
                 val delta = if (actionId == "previous") -1 else 1
                 day = (day + delta).coerceIn(0, current.meeting.days - 1)
             }
@@ -445,8 +493,8 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 applyPendingRange()
                 ranges.firstOrNull { it.day == day && it.start == start }?.let {
                     editingRange = it
-                    fromDraft = timeText(it.start)
-                    toDraft = timeText(it.end)
+                    fromDraft = it.start
+                    toDraft = it.end
                 }
             }
             actionId == "clearRangeDraft" -> clearRangeDraft()
@@ -523,8 +571,6 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private fun updateInput(actionId: String, value: String?): Boolean {
         when (actionId) {
             "name" -> name = value.orEmpty().take(MAX_NAME)
-            "fromTime" -> fromDraft = value.orEmpty().take(8)
-            "toTime" -> toDraft = value.orEmpty().take(8)
             "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
             "start" -> startDraft = value.orEmpty().take(10)
             "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
@@ -637,10 +683,44 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         clearRangeDraft()
     }
 
+    private fun handleTimePickerAction(actionId: String, value: String?): Boolean {
+        when {
+            actionId.startsWith("pickTime:") -> openTimePicker(TimePicker.valueOf(actionId.substringAfter(':')))
+            actionId == "minuteGroup" -> minuteGroup = value?.toIntOrNull()?.takeIf { it in 0..5 } ?: minuteGroup
+            actionId.startsWith("setTime:") -> selectTimeValue(actionId.substringAfter(':').toInt())
+            actionId == "closeTimePicker" -> timePicker = null
+            else -> return false
+        }
+        return true
+    }
+
+    private fun timeDraft(picker: TimePicker) = if (picker.end) toDraft else fromDraft
+
+    private fun openTimePicker(picker: TimePicker) {
+        timePicker = picker.takeUnless { it == timePicker }
+        minuteGroup = ((timeDraft(picker) ?: 0) % 60) / 10
+    }
+
+    private fun selectTimeValue(choice: Int) {
+        val picker = timePicker ?: return
+        val current = timeDraft(picker)
+        val next = if (picker.hour) {
+            require(choice in 0..(if (picker.end) 24 else 23))
+            if (choice == 24) MINUTES_PER_DAY else choice * 60 + (current ?: 0) % 60
+        } else {
+            require(current != null && current < MINUTES_PER_DAY && choice in 0..59)
+            current / 60 * 60 + choice
+        }
+        if (picker.end) toDraft = next else fromDraft = next
+        timePicker = null
+    }
+
     private fun applyPendingRange(required: Boolean = false) {
-        if (!required && fromDraft.isBlank() && toDraft.isBlank() && editingRange == null) return
-        require(fromDraft.isNotBlank() && toDraft.isNotBlank()) { "请填完整的起止时间。" }
-        val range = TimeRange(day, parseTime(fromDraft), parseTime(toDraft))
+        val from = fromDraft
+        val to = toDraft
+        if (!required && from == null && to == null && editingRange == null) return
+        require(from != null && to != null) { "请选择开始和结束时间。" }
+        val range = TimeRange(day, from, to)
         val updated = normalize(ranges.filterNot { it == editingRange } + range)
         require(updated.count { it.day == day } <= MAX_RANGES_PER_DAY) {
             "一天最多填写 ${MAX_RANGES_PER_DAY} 段不相连的时间。"
@@ -650,9 +730,10 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     }
 
     private fun clearRangeDraft() {
-        fromDraft = ""
-        toDraft = ""
+        fromDraft = null
+        toDraft = null
         editingRange = null
+        timePicker = null
     }
 
     private fun <T> decodeCode(invite: Boolean, decode: (String) -> T): T = try {
@@ -700,6 +781,7 @@ private fun durationText(minutes: Int): String {
 private fun dateRange(meeting: Meeting) =
     "${dateText(meeting.start)} – ${dateText(meeting.end)} · 北京时间"
 private fun full(child: UiNode) = UiFillWidthNode(child)
+private fun twoDigits(value: Int) = value.toString().padStart(2, '0')
 private fun heading(text: String) = UiTextNode(text, UiTextStyle.Section, bold = true)
 private fun caption(text: String) = UiTextNode(text, UiTextStyle.Caption, secondary = true)
 private fun column(vararg children: UiNode) = UiColumnNode(children.toList(), spacingDp = 14)

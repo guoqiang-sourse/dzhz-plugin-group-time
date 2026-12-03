@@ -110,17 +110,6 @@ internal fun availability(group: Group, minimumMinutes: Int): Availability {
     return Availability(unanimous, partial.filter { it.count == best }.sortedWith(order))
 }
 
-internal fun parseTime(text: String): Int {
-    val match = Regex("""([0-9]{1,2})[:：]([0-9]{2})""").matchEntire(text.trim())
-        ?: throw IllegalArgumentException("时间请填成 09:15 这样的格式。")
-    val hour = match.groupValues[1].toInt()
-    val minute = match.groupValues[2].toInt()
-    require(minute in 0..59 && (hour in 0..23 || hour == 24 && minute == 0)) {
-        "时间应在 00:00 到 24:00 之间。"
-    }
-    return hour * 60 + minute
-}
-
 internal fun timeText(minutes: Int) =
     (minutes / 60).toString().padStart(2, '0') + ":" + (minutes % 60).toString().padStart(2, '0')
 internal fun dateText(date: LocalDate): String =
