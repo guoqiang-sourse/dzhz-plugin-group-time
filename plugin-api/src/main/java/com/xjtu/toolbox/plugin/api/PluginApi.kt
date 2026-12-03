@@ -134,6 +134,9 @@ interface PluginContext {
      */
     fun schoolTool(name: String, argsJson: String): String
 
+    /** 读取当前账号已缓存的资料 JSON。宿主版本号 104 起可用。 */
+    fun currentUserProfile(): String
+
     /** 读插件 APK 里的 assets 文件；不存在返回 null。 */
     fun openAsset(name: String): ByteArray?
 
