@@ -7,6 +7,9 @@ import com.xjtu.toolbox.plugin.api.*
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
+import org.json.JSONObject
+
+private const val PROFILE_MIN_HOST_VERSION = 104
 
 class GroupTimePlugin : PluginEntry {
     override fun create(context: PluginContext): Plugin = object : Plugin {
@@ -122,6 +125,11 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         return full(column(
             full(card(
                 UiFieldNode("你的昵称", name, "name", "组员认识的名字"),
+                if (context.appVersionCode >= PROFILE_MIN_HOST_VERSION) {
+                    UiTextNode("填入真名", UiTextStyle.Caption, actionId = "fillRealName")
+                } else {
+                    UiSpacerNode(0)
+                },
                 full(UiRowNode(listOf(
                     UiButtonNode("‹ 前一天", "previous", UiButtonStyle.Plain, enabled = day > 0),
                     UiWeightNode(1f, full(UiColumnNode(listOf(
@@ -263,6 +271,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                     pendingDelete = null
                 }
                 current == null -> return
+                actionId == "fillRealName" -> fillRealName()
                 actionId == "home" -> {
                     saveShelf(shelf.copy(active = null))
                     restoreBallot()
@@ -368,6 +377,22 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
 
     private fun saveGroup(next: Group) =
         saveShelf(shelf.copy(groups = shelf.groups.map { if (it.meeting.id == next.meeting.id) next else it }))
+
+    private fun fillRealName() {
+        if (context.appVersionCode < PROFILE_MIN_HOST_VERSION) return
+        val realName = runCatching {
+            val result = JSONObject(context.currentUserProfile())
+            if (result.opt("ok") != true) return@runCatching null
+            (result.optJSONObject("profile")?.opt("name") as? String)?.trim()
+        }.getOrNull()
+        if (realName.isNullOrBlank()) {
+            context.toast("暂时取不到姓名，请手动填写昵称。")
+        } else if (realName.length > MAX_NAME) {
+            context.toast("姓名超过昵称长度，请手动填写昵称。")
+        } else {
+            name = realName
+        }
+    }
 
     private fun restoreBallot() {
         val current = group
