@@ -25,7 +25,9 @@ private enum class TimePicker(val label: String, val end: Boolean, val hour: Boo
     StartHour("开始时间 · 小时", end = false, hour = true),
     StartMinute("开始时间 · 分钟", end = false, hour = false),
     EndHour("结束时间 · 小时", end = true, hour = true),
-    EndMinute("结束时间 · 分钟", end = true, hour = false),
+    EndMinute("结束时间 · 分钟", end = true, hour = false);
+
+    val lastHour get() = if (end) 24 else 23
 }
 
 private class GroupPage(private val context: PluginContext) : PluginPage() {
@@ -294,7 +296,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private fun timeOptions(picker: TimePicker): UiNode {
         val value = timeDraft(picker)
         val selected = if (picker.hour) value?.div(60) else value?.rem(60)
-        val choices = if (picker.hour) 0..(if (picker.end) 24 else 23)
+        val choices = if (picker.hour) 0..picker.lastHour
             else minuteGroup * 10 until (minuteGroup + 1) * 10
         return full(UiColumnNode(listOf(
             heading(picker.label),
@@ -698,14 +700,14 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
 
     private fun openTimePicker(picker: TimePicker) {
         timePicker = picker.takeUnless { it == timePicker }
-        minuteGroup = ((timeDraft(picker) ?: 0) % 60) / 10
+        minuteGroup = (timeDraft(picker) ?: 0) % 60 / 10
     }
 
     private fun selectTimeValue(choice: Int) {
         val picker = timePicker ?: return
         val current = timeDraft(picker)
         val next = if (picker.hour) {
-            require(choice in 0..(if (picker.end) 24 else 23))
+            require(choice in 0..picker.lastHour)
             if (choice == 24) MINUTES_PER_DAY else choice * 60 + (current ?: 0) % 60
         } else {
             require(current != null && current < MINUTES_PER_DAY && choice in 0..59)
