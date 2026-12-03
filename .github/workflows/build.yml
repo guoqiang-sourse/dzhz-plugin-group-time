@@ -30,17 +30,12 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          version=$(python3 -c 'import json; print(json.load(open("plugin.manifest.json"))["version"])')
-          if [[ -n "$RELEASE_VERSION" ]]; then
-            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-              echo '::error::请在默认分支上发版。'
-              exit 1
-            fi
-            if [[ "$RELEASE_VERSION" != "$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo '::error::发版版本必须与 plugin.manifest.json 中的版本一致，格式为 X.Y.Z。'
-              exit 1
-            fi
+          python3 -B -m unittest discover -s scripts
+          if [[ -n "$RELEASE_VERSION" && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo '::error::请在默认分支上发版。'
+            exit 1
           fi
+          version=$(python3 scripts/release_metadata.py --requested-version "$RELEASE_VERSION")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: 安装 JDK 21
@@ -88,18 +83,35 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: plugin-release-${{ github.repository }}
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: plugin-package-${{ needs.build.outputs.version }}
           path: dist
 
       - name: 发布插件
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
+          previous_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          previous_manifest="$RUNNER_TEMP/previous-plugin.manifest.json"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/contents/plugin.manifest.json" \
+            -f "ref=$previous_tag" --jq .content | base64 --decode > "$previous_manifest"
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 scripts/release_metadata.py --requested-version "$VERSION" \
+            --previous-manifest "$previous_manifest" --notes-file "$notes"
+          printf '\n安装：岱宗盒子 → 插件 → 设置 → 从文件安装，选择下载的 ZIP。\n' >> "$notes"
+
           tag="v$VERSION"
           refs=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$tag" "refs/tags/$tag^{}")
           tagged_commit=$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)
@@ -111,4 +123,4 @@ jobs:
           mv dist/plugin.zip "$asset"
           gh release create "$tag" "$asset" --target "$GITHUB_SHA" \
             --title "小组约时间 $tag" \
-            --notes '安装：岱宗盒子 → 插件 → 设置 → 从文件安装，选择下载的 ZIP。'
+            --notes-file "$notes"
