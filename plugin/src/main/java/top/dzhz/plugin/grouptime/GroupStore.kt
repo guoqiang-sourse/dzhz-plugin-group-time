@@ -11,6 +11,15 @@ internal data class Shelf(val groups: List<Group> = emptyList(), val active: UUI
 
 internal class GroupStore(directory: String) {
     private val file = AtomicFile(File(directory, "groups-v1.json"))
+    private val privacyConsent = AtomicFile(File(directory, "privacy-consent-v1"))
+
+    fun hasPrivacyConsent(): Boolean = try {
+        privacyConsent.readFully().contentEquals(byteArrayOf(1))
+    } catch (_: FileNotFoundException) {
+        false
+    }
+
+    fun acceptPrivacyConsent() = privacyConsent.writeBytes(byteArrayOf(1))
 
     fun read(): Shelf = try {
         val json = JSONObject(file.readFully().toString(Charsets.UTF_8))
@@ -51,12 +60,16 @@ internal class GroupStore(directory: String) {
         }
         val bytes = JSONObject().put("groups", groups)
             .put("active", shelf.active?.toString().orEmpty()).toString().toByteArray(Charsets.UTF_8)
-        val output = file.startWrite()
+        file.writeBytes(bytes)
+    }
+
+    private fun AtomicFile.writeBytes(bytes: ByteArray) {
+        val output = startWrite()
         try {
             output.write(bytes)
-            file.finishWrite(output)
+            finishWrite(output)
         } catch (error: Exception) {
-            file.failWrite(output)
+            failWrite(output)
             throw error
         }
     }
