@@ -7,15 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '留空只构建；发版时填写清单中的版本号（如 1.2.0）'
+        description: '留空只构建；发版或补同步时填写版本号（如 1.2.0）'
         required: false
         type: string
+      discussion_only:
+        description: '只补同步已有 Release 到岱宗社区'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: inputs.discussion_only != true
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -30,17 +36,12 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          version=$(python3 -c 'import json; print(json.load(open("plugin.manifest.json"))["version"])')
-          if [[ -n "$RELEASE_VERSION" ]]; then
-            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-              echo '::error::请在默认分支上发版。'
-              exit 1
-            fi
-            if [[ "$RELEASE_VERSION" != "$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo '::error::发版版本必须与 plugin.manifest.json 中的版本一致，格式为 X.Y.Z。'
-              exit 1
-            fi
+          python3 -B -m unittest discover -s scripts
+          if [[ -n "$RELEASE_VERSION" && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo '::error::请在默认分支上发版。'
+            exit 1
           fi
+          version=$(python3 scripts/release_metadata.py --requested-version "$RELEASE_VERSION")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: 安装 JDK 21
@@ -83,23 +84,40 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.version != '' && !inputs.discussion_only
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: plugin-release-${{ github.repository }}
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: plugin-package-${{ needs.build.outputs.version }}
           path: dist
 
       - name: 发布插件
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
+          previous_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          previous_manifest="$RUNNER_TEMP/previous-plugin.manifest.json"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/contents/plugin.manifest.json" \
+            -f "ref=$previous_tag" --jq .content | base64 --decode > "$previous_manifest"
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 scripts/release_metadata.py --requested-version "$VERSION" \
+            --previous-manifest "$previous_manifest" --notes-file "$notes"
+          printf '\n安装：岱宗盒子 → 插件 → 设置 → 从文件安装，选择下载的 ZIP。\n' >> "$notes"
+
           tag="v$VERSION"
           refs=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$tag" "refs/tags/$tag^{}")
           tagged_commit=$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)
@@ -111,4 +129,44 @@ jobs:
           mv dist/plugin.zip "$asset"
           gh release create "$tag" "$asset" --target "$GITHUB_SHA" \
             --title "小组约时间 $tag" \
-            --notes '安装：岱宗盒子 → 插件 → 设置 → 从文件安装，选择下载的 ZIP。'
+            --notes-file "$notes"
+
+  discussion:
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          (inputs.discussion_only || (needs.release.result == 'success' && vars.DZHZ_DISCUSSION_URL != '')) }}
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    concurrency:
+      group: dzhz-discussion-sync-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 同步岱宗社区
+        shell: bash
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          DISCUSSION_TOKEN: ${{ secrets.DZHZ_DISCUSSION_TOKEN }}
+          DISCUSSION_URL: ${{ vars.DZHZ_DISCUSSION_URL }}
+          DISCUSSION_ONLY: ${{ inputs.discussion_only }}
+          WAIT_FOR_MARKET: ${{ vars.DZHZ_MARKET_WAIT }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" || -z "$VERSION" ]]; then
+            echo '::error::请在默认分支运行并填写要同步的版本。'
+            exit 1
+          fi
+          if [[ -z "$DISCUSSION_TOKEN" || -z "$DISCUSSION_URL" ]]; then
+            echo '社区同步需要配置 DZHZ_DISCUSSION_URL 和 DZHZ_DISCUSSION_TOKEN。' >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$DISCUSSION_ONLY" == 'true' ]]; then exit 1; fi
+            exit 0
+          fi
+          wait_seconds=0
+          if [[ "$WAIT_FOR_MARKET" == 'true' ]]; then wait_seconds=180; fi
+          python3 scripts/discussion_sync.py --repository "$GITHUB_REPOSITORY" \
+            --version "$VERSION" --discussion-url "$DISCUSSION_URL" --wait-seconds "$wait_seconds"
