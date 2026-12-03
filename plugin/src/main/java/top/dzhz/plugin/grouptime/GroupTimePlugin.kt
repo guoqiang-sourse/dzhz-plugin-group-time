@@ -3,10 +3,13 @@ package top.dzhz.plugin.grouptime
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import com.xjtu.toolbox.plugin.api.*
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
+import kotlin.concurrent.thread
 import org.json.JSONObject
 
 private const val PROFILE_MIN_HOST_VERSION = 104
@@ -39,36 +42,101 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private var minimumMinutes = 60
     private var resultPage = 0
     private var storageError = false
+    private var privacyAccepted = false
+    private var privacyDeclined = false
     private var pendingRemove: UUID? = null
     private var pendingDelete: UUID? = null
+    private var pickedMember: UUID? = null
+    private var syncBusy = false
+    private var received = emptyList<Ballot>()
+    private var invalidReplies = 0
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+
+    private val visibleGroup: Group?
+        get() = group?.let { saved ->
+            if (saved.online?.isOrganizer != true) saved
+            else saved.copy(ballots = saved.ballots + received.filter { reply ->
+                saved.ballots.none { it.member == reply.member }
+            })
+        }
 
     override fun id() = "home"
 
     override fun onStart() {
+        privacyDeclined = false
+        privacyAccepted = runCatching { store.hasPrivacyConsent() }.getOrDefault(false)
+        if (privacyAccepted) loadGroups()
+        invalidate()
+    }
+
+    private fun loadGroups() {
         try {
             shelf = store.read()
             storageError = false
             restoreBallot()
+            clearReceived()
         } catch (_: Exception) {
             storageError = true
         }
-        invalidate()
+    }
+
+    override fun onResume() {
+        if (privacyAccepted && !storageError && tab != Tab.Vote) group?.let(::refreshOnline)
     }
 
     override fun render(): UiNode {
+        if (!privacyAccepted) return privacyNotice()
         if (storageError) return UiEmptyNode("暂时打不开本地小组", "原有数据仍在，请退出页面后重试。")
-        val current = group ?: return lobby()
+        val current = visibleGroup ?: return lobby()
+        if (current.online?.isOrganizer == false) return full(column(meetingHeader(current), vote(current)))
         return full(column(
             meetingHeader(current),
             full(UiGridNode(3, Tab.entries.map { menu ->
-                button(menu.label, "tab:${menu.name}", if (menu == tab) UiButtonStyle.Filled else UiButtonStyle.Tonal)
+                button(menu.label, "tab:${menu.name}", if (menu == tab) UiButtonStyle.Filled else UiButtonStyle.Tonal, !syncBusy)
             })),
             when (tab) {
                 Tab.Vote -> vote(current)
-                Tab.Exchange -> exchange(current)
-                Tab.Results -> results(current)
+                Tab.Exchange -> if (current.online == null) exchange(current) else onlineExchange(current)
+                Tab.Results -> if (current.online == null) results(current)
+                    else full(column(syncControls(), results(current)))
             },
         ))
+    }
+
+    private fun privacyNotice(): UiNode = full(card(
+        UiTextNode("使用前请确认", UiTextStyle.Title, bold = true),
+        if (privacyDeclined) {
+            caption("你已选择暂不使用。可以返回岱宗盒子，或重新查看隐私说明。")
+        } else {
+            caption("插件使用你填写的昵称和空闲时段。在线提交前，应答会在设备上加密，云端保存应答密文，由创组设备解密。组织者能看到你提交的昵称和时段。")
+        },
+        if (privacyDeclined) {
+            button("重新查看隐私说明", "privacy:review")
+        } else {
+            full(column(
+                caption("离线应答由你主动分享，收到应答的人可以读取。昵称可以手动填写，填入真名由你选择。"),
+                button("同意并使用", "privacy:accept"),
+                button("暂不使用", "privacy:decline", UiButtonStyle.Plain),
+            ))
+        },
+    ))
+
+    private fun handlePrivacyAction(actionId: String) {
+        when (actionId) {
+            "privacy:accept" -> {
+                if (privacyDeclined) return
+                try {
+                    store.acceptPrivacyConsent()
+                    privacyAccepted = true
+                    loadGroups()
+                } catch (_: Exception) {
+                    context.toast("暂时无法保存你的选择，请重试。")
+                }
+            }
+            "privacy:decline" -> privacyDeclined = true
+            "privacy:review" -> privacyDeclined = false
+        }
+        invalidate()
     }
 
     private fun lobby() = full(column(
@@ -83,25 +151,30 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             UiSelectNode("选择范围", daysDraft.toString(), listOf(3, 7, 14).map {
                 UiOption(it.toString(), "${it}天")
             }, "days"),
-            button("发起约时间", "create"),
+            button("发起在线小组", "createOnline", enabled = !syncBusy),
+            button("发起离线小组", "create", UiButtonStyle.Tonal, !syncBusy),
+            caption(if (syncBusy) "正在创建在线小组…" else "在线应答会在设备上加密，只有创组设备能解密。"),
         )),
         heading("加入小组"),
         full(card(
             UiFieldNode("粘贴邀请", code, "code", "可直接粘贴整条邀请消息"),
-            button("加入小组", "join", UiButtonStyle.Tonal),
+            button("加入小组", "join", UiButtonStyle.Tonal, !syncBusy),
         )),
-        if (shelf.groups.isEmpty()) caption("空闲时段只保存在本机。你可以把邀请或应答通过聊天发给组员。")
+        if (shelf.groups.isEmpty()) caption("离线小组通过聊天分享邀请和应答。")
         else full(card(*buildList {
             add(heading("我的小组"))
             shelf.groups.forEach { saved ->
                 val meeting = saved.meeting
                 add(UiListItemNode(meeting.title, dateRange(meeting), "${saved.ballots.size} 份应答", "open:${meeting.id}"))
                 if (pendingDelete == meeting.id) {
-                    add(caption("删除会清除此设备中的小组及应答。"))
-                    add(button("确认移除", "delete:${meeting.id}", UiButtonStyle.Tonal))
+                    add(caption(if (saved.online?.isOrganizer == true)
+                        "删除后邀请失效，云端密文和此设备上的解密密钥都会移除。"
+                    else "删除会清除此设备中的小组及应答。"))
+                    add(button("确认移除", "delete:${meeting.id}", UiButtonStyle.Tonal, !syncBusy))
                     add(button("取消", "cancelDelete", UiButtonStyle.Plain))
                 } else {
-                    add(UiTextNode("移除本机小组", UiTextStyle.Caption, actionId = "askDelete:${meeting.id}"))
+                    val removeLabel = if (saved.online?.isOrganizer == true) "结束并移除在线小组" else "移除本机小组"
+                    add(UiTextNode(removeLabel, UiTextStyle.Caption, actionId = "askDelete:${meeting.id}"))
                 }
             }
         }.toTypedArray())),
@@ -116,6 +189,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         ))),
         UiTextNode(group.meeting.title, UiTextStyle.Title, bold = true, maxLines = 2),
         caption(dateRange(group.meeting)),
+        if (group.online == null) UiSpacerNode(0) else caption(if (syncBusy) "正在同步…" else "加密在线小组"),
     ))
 
     private fun vote(group: Group): UiNode {
@@ -156,8 +230,9 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             )),
             full(card(
                 UiKeyValueNode("你已选择", "${durationText(ranges.sumOf { it.duration })}"),
-                button("保存并复制应答", "save"),
-                caption("没有空也可以提交。修改后请把新应答发给组织者。"),
+                button(if (group.online == null) "保存并复制应答" else "加密提交", "save", enabled = !syncBusy),
+                caption(if (group.online == null) "没有空也可以提交。修改后请把新应答发给组织者。"
+                    else "只有组织者能解密。没有空也可以提交，重新提交会更新自己的应答。"),
             )),
         ))
     }
@@ -195,6 +270,45 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             }
             if (group.ballots.size >= 2) add(button("看共同空闲", "tab:Results"))
         }.toTypedArray())),
+    ))
+
+    private fun onlineExchange(group: Group): UiNode = full(column(
+        full(card(
+            heading("邀请组员"),
+            caption("组员需要支持在线小组的插件版本。在线邀请在创建后 30 天失效。"),
+            caption("只有本设备能解密应答。清除岱宗盒子数据或换手机后无法取回。"),
+            full(UiGridNode(2, listOf(button("复制邀请", "invite"), button("分享到…", "share", UiButtonStyle.Tonal)))),
+        )),
+        syncControls(),
+        full(card(*buildList {
+            add(heading("已收集 · ${group.ballots.size} 人"))
+            group.ballots.forEach { ballot ->
+                val own = ballot.member == group.ownMember
+                add(UiListItemNode(
+                    ballot.name + if (own) "（我）" else "",
+                    if (ballot.ranges.isEmpty()) "没有空闲" else durationText(ballot.ranges.sumOf { it.duration }),
+                    if (pickedMember == ballot.member) "收起" else "查看时段",
+                    "details:${ballot.member}",
+                ))
+                if (pickedMember == ballot.member) {
+                    ballot.ranges.groupBy { it.day }.forEach { (dayIndex, ranges) ->
+                        val date = dateText(group.meeting.start.plusDays(dayIndex.toLong()))
+                        val times = ranges.joinToString("、") { "${timeText(it.start)}–${timeText(it.end)}" }
+                        add(caption("$date · $times"))
+                    }
+                    if (own) add(button("修改我的应答", "tab:Vote", UiButtonStyle.Plain))
+                    else if (pendingRemove == ballot.member) {
+                        add(button("确认移除这份应答", "remove:${ballot.member}", UiButtonStyle.Tonal, !syncBusy))
+                        add(button("取消", "cancelRemove", UiButtonStyle.Plain))
+                    } else add(button("移除这份应答", "askRemove:${ballot.member}", UiButtonStyle.Plain))
+                }
+            }
+        }.toTypedArray())),
+    ))
+
+    private fun syncControls() = full(card(
+        button(if (syncBusy) "正在同步…" else "刷新在线应答", "refreshOnline", UiButtonStyle.Tonal, !syncBusy),
+        if (invalidReplies == 0) UiSpacerNode(0) else caption("有 $invalidReplies 份应答未能解密或校验。"),
     ))
 
     private fun results(group: Group): UiNode {
@@ -242,109 +356,18 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     }
 
     override fun onAction(actionId: String, value: String?) {
+        if (!privacyAccepted) {
+            handlePrivacyAction(actionId)
+            return
+        }
+        if (syncBusy || storageError) return
+        if (updateInput(actionId, value)) {
+            invalidate()
+            return
+        }
         try {
-            val current = group
-            when {
-                actionId == "name" -> name = value.orEmpty().take(MAX_NAME)
-                actionId == "fromTime" -> fromDraft = value.orEmpty().take(8)
-                actionId == "toTime" -> toDraft = value.orEmpty().take(8)
-                actionId == "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
-                actionId == "start" -> startDraft = value.orEmpty().take(10)
-                actionId == "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
-                actionId == "code" -> code = value.orEmpty().take(4097)
-                actionId == "create" -> {
-                    require(titleDraft.isNotBlank()) { "请输入小组名称。" }
-                    val start = runCatching { LocalDate.parse(startDraft) }.getOrElse {
-                        throw IllegalArgumentException("日期格式应为 YYYY-MM-DD。")
-                    }
-                    require(start.year in 2000..2100) { "请填写 2000 至 2100 年之间的日期。" }
-                    open(Meeting(UUID.randomUUID(), titleDraft.trim(), start, daysDraft), Tab.Exchange)
-                }
-                actionId == "join" -> open(decodeCode(invite = true) { Sharing.readInvite(it) }, Tab.Vote)
-                actionId.startsWith("open:") -> shelf.groups.firstOrNull { it.meeting.id.toString() == actionId.substringAfter(':') }
-                    ?.let { open(it.meeting, Tab.Vote) }
-                actionId.startsWith("askDelete:") -> pendingDelete = UUID.fromString(actionId.substringAfter(':'))
-                actionId == "cancelDelete" -> pendingDelete = null
-                actionId.startsWith("delete:") -> {
-                    val id = UUID.fromString(actionId.substringAfter(':'))
-                    if (id == pendingDelete) saveShelf(shelf.copy(groups = shelf.groups.filterNot { it.meeting.id == id }))
-                    pendingDelete = null
-                }
-                current == null -> return
-                actionId == "fillRealName" -> fillRealName()
-                actionId == "home" -> {
-                    saveShelf(shelf.copy(active = null))
-                    restoreBallot()
-                    code = ""
-                    pendingRemove = null
-                    pendingDelete = null
-                }
-                actionId.startsWith("tab:") -> {
-                    tab = Tab.valueOf(actionId.substringAfter(':'))
-                    code = ""
-                    pendingRemove = null
-                }
-                actionId == "previous" || actionId == "next" -> {
-                    applyPendingRange()
-                    val delta = if (actionId == "previous") -1 else 1
-                    day = (day + delta).coerceIn(0, current.meeting.days - 1)
-                }
-                actionId == "addRange" -> applyPendingRange(required = true)
-                actionId.startsWith("editRange:") -> {
-                    val start = actionId.substringAfter(':').toInt()
-                    applyPendingRange()
-                    ranges.firstOrNull { it.day == day && it.start == start }?.let {
-                        editingRange = it
-                        fromDraft = timeText(it.start)
-                        toDraft = timeText(it.end)
-                    }
-                }
-                actionId == "clearRangeDraft" -> clearRangeDraft()
-                actionId == "removeRange" -> {
-                    ranges = ranges.filterNot { it == editingRange }
-                    clearRangeDraft()
-                }
-                actionId == "invite" -> copy(inviteText(current.meeting), "已复制邀请")
-                actionId == "share" -> shareInvite(current.meeting)
-                actionId == "copyReply" -> current.ballots.firstOrNull { it.member == current.ownMember }
-                    ?.let { copy(replyText(current.meeting, it), "已复制应答") }
-                actionId == "save" -> {
-                    val cleanName = name.trim()
-                    require(cleanName.isNotEmpty()) { "请填一个昵称。" }
-                    applyPendingRange()
-                    val ballot = Ballot(current.meeting.id, current.ownMember, cleanName, ranges)
-                    saveGroup(current.put(ballot))
-                    copy(replyText(current.meeting, ballot), "已保存并复制应答")
-                    tab = Tab.Exchange
-                }
-                actionId == "import" -> {
-                    val ballot = decodeCode(invite = false) { Sharing.readReply(it) }
-                    saveGroup(current.put(ballot))
-                    if (ballot.member == current.ownMember) restoreBallot()
-                    code = ""
-                    resultPage = 0
-                    context.toast("已收录 ${ballot.name} 的应答")
-                }
-                actionId.startsWith("askRemove:") -> pendingRemove = UUID.fromString(actionId.substringAfter(':'))
-                actionId == "cancelRemove" -> pendingRemove = null
-                actionId.startsWith("remove:") -> {
-                    val id = UUID.fromString(actionId.substringAfter(':'))
-                    if (id == pendingRemove && id != current.ownMember) {
-                        saveGroup(current.copy(ballots = current.ballots.filterNot { it.member == id }))
-                        resultPage = 0
-                    }
-                    pendingRemove = null
-                }
-                actionId == "minimum" -> {
-                    minimumMinutes = value?.toIntOrNull()?.takeIf { it in meetingLengths } ?: 60
-                    resultPage = 0
-                }
-                actionId.startsWith("resultPage:") -> resultPage = actionId.substringAfter(':').toInt().coerceAtLeast(0)
-                actionId.startsWith("result:") -> {
-                    val time = actionId.split(':').drop(1).map(String::toInt)
-                    val date = current.meeting.start.plusDays(time[0].toLong())
-                    copy("「${current.meeting.title}」${dateText(date)} ${timeText(time[1])}–${timeText(time[2])}（北京时间）", "已复制时间")
-                }
+            if (!handleLobbyAction(actionId)) {
+                group?.let { handleGroupAction(it, actionId, value) }
             }
         } catch (error: IllegalArgumentException) {
             context.toast(error.message ?: "请检查填写内容")
@@ -354,11 +377,179 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         invalidate()
     }
 
-    private fun open(meeting: Meeting, nextTab: Tab) {
+    private fun handleLobbyAction(actionId: String): Boolean {
+        when {
+            actionId == "create" || actionId == "createOnline" -> {
+                require(titleDraft.isNotBlank()) { "请输入小组名称。" }
+                val start = runCatching { LocalDate.parse(startDraft) }.getOrElse {
+                    throw IllegalArgumentException("日期格式应为 YYYY-MM-DD。")
+                }
+                require(start.year in 2000..2100) { "请填写 2000 至 2100 年之间的日期。" }
+                val meeting = Meeting(UUID.randomUUID(), titleDraft.trim(), start, daysDraft)
+                if (actionId == "createOnline") createOnline(meeting) else open(meeting, Tab.Exchange)
+            }
+            actionId == "join" -> {
+                val (meeting, invite) = decodeCode(invite = true, Sharing::readGroupInvite)
+                open(meeting, Tab.Vote, invite?.let { OnlineAccess(it, OnlineCrypto.token()) })
+            }
+            actionId.startsWith("open:") -> shelf.groups.firstOrNull { it.meeting.id.toString() == actionId.substringAfter(':') }
+                ?.let { saved ->
+                    val organizer = saved.online?.isOrganizer == true
+                    open(saved.meeting, if (organizer) Tab.Results else Tab.Vote)
+                    if (organizer) refreshOnline(saved)
+                }
+            actionId.startsWith("askDelete:") -> pendingDelete = UUID.fromString(actionId.substringAfter(':'))
+            actionId == "cancelDelete" -> pendingDelete = null
+            actionId.startsWith("delete:") -> {
+                val id = UUID.fromString(actionId.substringAfter(':'))
+                if (id == pendingDelete) {
+                    val selected = shelf.groups.firstOrNull { it.meeting.id == id }
+                    val access = selected?.online
+                    if (access?.isOrganizer == true) {
+                        sync({
+                            OnlineApi.close(id, access)
+                            OrganizerKeys.delete(id)
+                        }) { deleteLocal(id) }
+                    } else deleteLocal(id)
+                }
+                pendingDelete = null
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun handleGroupAction(current: Group, actionId: String, value: String?) {
+        when {
+            actionId == "fillRealName" -> fillRealName()
+            actionId == "home" -> {
+                saveShelf(shelf.copy(active = null))
+                restoreBallot()
+                clearReceived()
+                code = ""
+                pendingRemove = null
+                pendingDelete = null
+            }
+            actionId == "refreshOnline" -> refreshOnline(current)
+            actionId.startsWith("details:") -> {
+                val id = UUID.fromString(actionId.substringAfter(':'))
+                pickedMember = id.takeUnless { it == pickedMember }
+                pendingRemove = null
+            }
+            actionId.startsWith("tab:") -> {
+                tab = Tab.valueOf(actionId.substringAfter(':'))
+                code = ""
+                pendingRemove = null
+                pickedMember = null
+                if (tab != Tab.Vote) refreshOnline(current)
+            }
+            actionId == "previous" || actionId == "next" -> {
+                applyPendingRange()
+                val delta = if (actionId == "previous") -1 else 1
+                day = (day + delta).coerceIn(0, current.meeting.days - 1)
+            }
+            actionId == "addRange" -> applyPendingRange(required = true)
+            actionId.startsWith("editRange:") -> {
+                val start = actionId.substringAfter(':').toInt()
+                applyPendingRange()
+                ranges.firstOrNull { it.day == day && it.start == start }?.let {
+                    editingRange = it
+                    fromDraft = timeText(it.start)
+                    toDraft = timeText(it.end)
+                }
+            }
+            actionId == "clearRangeDraft" -> clearRangeDraft()
+            actionId == "removeRange" -> {
+                ranges = ranges.filterNot { it == editingRange }
+                clearRangeDraft()
+            }
+            actionId == "invite" -> copy(inviteText(current), "已复制邀请")
+            actionId == "share" -> shareInvite(current)
+            actionId == "copyReply" -> current.ballots.firstOrNull { it.member == current.ownMember }
+                ?.let { copy(replyText(current.meeting, it), "已复制应答") }
+            actionId == "save" -> saveReply(current)
+            actionId == "import" && current.online == null -> {
+                val ballot = decodeCode(invite = false) { Sharing.readReply(it) }
+                saveGroup(current.put(ballot))
+                if (ballot.member == current.ownMember) restoreBallot()
+                code = ""
+                resultPage = 0
+                context.toast("已收录 ${ballot.name} 的应答")
+            }
+            actionId.startsWith("askRemove:") -> pendingRemove = UUID.fromString(actionId.substringAfter(':'))
+            actionId == "cancelRemove" -> pendingRemove = null
+            actionId.startsWith("remove:") -> removeReply(current, actionId.substringAfter(':'))
+            actionId == "minimum" -> {
+                minimumMinutes = value?.toIntOrNull()?.takeIf { it in meetingLengths } ?: 60
+                resultPage = 0
+            }
+            actionId.startsWith("resultPage:") -> resultPage = actionId.substringAfter(':').toInt().coerceAtLeast(0)
+            actionId.startsWith("result:") -> {
+                val time = actionId.split(':').drop(1).map(String::toInt)
+                val date = current.meeting.start.plusDays(time[0].toLong())
+                copy("「${current.meeting.title}」${dateText(date)} ${timeText(time[1])}–${timeText(time[2])}（北京时间）", "已复制时间")
+            }
+        }
+    }
+
+    private fun saveReply(current: Group) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "请填一个昵称。" }
+        applyPendingRange()
+        val ballot = Ballot(current.meeting.id, current.ownMember, cleanName, ranges)
+        val updated = current.put(ballot)
+        val access = current.online
+        if (access == null) {
+            saveGroup(updated)
+            copy(replyText(current.meeting, ballot), "已保存并复制应答")
+            tab = Tab.Exchange
+        } else {
+            sync({ OnlineApi.submit(ballot, access) }) {
+                saveGroup(updated)
+                context.toast("应答已加密提交")
+            }
+        }
+    }
+
+    private fun removeReply(current: Group, memberId: String) {
+        val id = UUID.fromString(memberId)
+        if (id == pendingRemove && id != current.ownMember) {
+            val access = current.online
+            if (access == null) {
+                saveGroup(current.copy(ballots = current.ballots.filterNot { it.member == id }))
+                resultPage = 0
+            } else if (access.isOrganizer) {
+                sync({ OnlineApi.remove(current.meeting.id, id, access) }) {
+                    received = received.filterNot { it.member == id }
+                    pickedMember = null
+                    resultPage = 0
+                }
+            }
+        }
+        pendingRemove = null
+    }
+
+    private fun updateInput(actionId: String, value: String?): Boolean {
+        when (actionId) {
+            "name" -> name = value.orEmpty().take(MAX_NAME)
+            "fromTime" -> fromDraft = value.orEmpty().take(8)
+            "toTime" -> toDraft = value.orEmpty().take(8)
+            "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
+            "start" -> startDraft = value.orEmpty().take(10)
+            "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
+            "code" -> code = value.orEmpty().take(4097)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun open(meeting: Meeting, nextTab: Tab, online: OnlineAccess? = null) {
         val existing = shelf.groups.firstOrNull { it.meeting.id == meeting.id }
-        require(existing == null || existing.meeting == meeting) { "邀请与本机已有的小组不一致。" }
+        require(existing == null || existing.meeting == meeting && (online == null || existing.online?.invite == online.invite)) {
+            "邀请与本机已有的小组不一致。"
+        }
         require(existing != null || shelf.groups.size < MAX_MEETINGS) { "本机小组已满，请先移除一个旧小组。" }
-        val groups = if (existing == null) shelf.groups + Group(meeting, UUID.randomUUID()) else shelf.groups
+        val groups = if (existing == null) shelf.groups + Group(meeting, UUID.randomUUID(), online = online) else shelf.groups
         saveShelf(Shelf(groups, meeting.id))
         restoreBallot()
         tab = nextTab
@@ -368,6 +559,75 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         resultPage = 0
         pendingRemove = null
         pendingDelete = null
+        clearReceived()
+    }
+
+    private fun clearReceived() {
+        received = emptyList()
+        invalidReplies = 0
+        pickedMember = null
+    }
+
+    private fun deleteLocal(id: UUID) {
+        saveShelf(shelf.copy(groups = shelf.groups.filterNot { it.meeting.id == id }))
+    }
+
+    private fun createOnline(meeting: Meeting) {
+        require(shelf.groups.size < MAX_MEETINGS) { "本机小组已满，请先移除一个旧小组。" }
+        sync({
+            val publicKey = OrganizerKeys.create(meeting.id)
+            val access = OnlineAccess(
+                OnlineInvite(OnlineCrypto.token(), OnlineCrypto.encode(publicKey.encoded)),
+                OnlineCrypto.token(),
+                OnlineCrypto.token(),
+            )
+            try {
+                OnlineApi.create(meeting.id, access)
+                access
+            } catch (error: Exception) {
+                runCatching { OrganizerKeys.delete(meeting.id) }
+                throw error
+            }
+        }) { open(meeting, Tab.Exchange, it) }
+    }
+
+    private fun refreshOnline(group: Group) {
+        val access = group.online ?: return
+        if (!access.isOrganizer) return
+        sync({ OnlineApi.collect(group.meeting, access, OrganizerKeys.privateKey(group.meeting.id)) }) { result ->
+            received = result.ballots
+            invalidReplies = result.invalid
+            if (pickedMember != group.ownMember && received.none { it.member == pickedMember }) pickedMember = null
+            resultPage = 0
+        }
+    }
+
+    private fun <T> sync(task: () -> T, done: (T) -> Unit) {
+        if (syncBusy) return
+        syncBusy = true
+        invalidate()
+        thread(name = "grouptime-online") {
+            val result = runCatching(task)
+            main.post {
+                syncBusy = false
+                try {
+                    done(result.getOrThrow())
+                } catch (error: OnlineError) {
+                    context.toast(when (error.status) {
+                        403 -> "没有权限，请检查在线邀请。"
+                        409 -> "在线小组已满或发生冲突。"
+                        410 -> "在线小组已结束或过期。"
+                        429 -> "在线服务暂时繁忙，请稍后重试。"
+                        else -> "在线操作失败，请重试。"
+                    })
+                } catch (error: IllegalArgumentException) {
+                    context.toast(error.message ?: "在线操作失败，请重试。")
+                } catch (_: Exception) {
+                    context.toast("在线操作失败，请检查网络后重试。")
+                }
+                invalidate()
+            }
+        }
     }
 
     private fun saveShelf(next: Shelf) {
@@ -427,8 +687,11 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         throw IllegalArgumentException("${fallback}代码无效或不完整，请重新复制。", error)
     }
 
-    private fun inviteText(meeting: Meeting) =
-        "来参加「${meeting.title}」· ${dateRange(meeting)}\n在岱宗盒子打开「小组约时间」，粘贴这条消息加入。\n${Sharing.invite(meeting)}"
+    private fun inviteText(group: Group): String {
+        val meeting = group.meeting
+        return "来参加「${meeting.title}」· ${dateRange(meeting)}\n在岱宗盒子打开「小组约时间」，粘贴这条消息加入。\n" +
+            Sharing.invite(meeting, group.online?.invite)
+    }
 
     private fun replyText(meeting: Meeting, ballot: Ballot) =
         "「${meeting.title}」· ${ballot.name} 的应答\n${Sharing.reply(ballot)}"
@@ -440,8 +703,8 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         context.toast(message)
     }
 
-    private fun shareInvite(meeting: Meeting) {
-        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, inviteText(meeting))
+    private fun shareInvite(group: Group) {
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, inviteText(group))
         val chooser = Intent.createChooser(send, "发送小组邀请").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.applicationContext.startActivity(chooser)
     }

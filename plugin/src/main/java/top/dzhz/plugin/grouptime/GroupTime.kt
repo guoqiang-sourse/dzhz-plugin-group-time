@@ -35,7 +35,12 @@ internal fun normalize(ranges: List<TimeRange>): List<TimeRange> = buildList {
 }
 
 internal data class Ballot(val meeting: UUID, val member: UUID, val name: String, val ranges: List<TimeRange>)
-internal data class Group(val meeting: Meeting, val ownMember: UUID, val ballots: List<Ballot> = emptyList()) {
+internal data class Group(
+    val meeting: Meeting,
+    val ownMember: UUID,
+    val ballots: List<Ballot> = emptyList(),
+    val online: OnlineAccess? = null,
+) {
     fun put(ballot: Ballot): Group {
         require(ballot.meeting == meeting.id) { "这份应答码属于另一个小组。" }
         val ranges = normalize(ballot.ranges)
