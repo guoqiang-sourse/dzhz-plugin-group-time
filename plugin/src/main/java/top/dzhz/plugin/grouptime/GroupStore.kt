@@ -19,7 +19,14 @@ internal class GroupStore(directory: String) {
             val item = groups.getJSONObject(index)
             val meeting = Sharing.meeting(item.getJSONObject("meeting"))
             val ballots = item.getJSONArray("ballots")
-            val group = Group(meeting, UUID.fromString(item.getString("own")))
+            val online = item.optJSONObject("online")?.let {
+                OnlineAccess(
+                    OnlineInvite.fromJson(it),
+                    it.getString("memberKey"),
+                    it.optString("organizerKey").takeIf(String::isNotEmpty),
+                )
+            }
+            val group = Group(meeting, UUID.fromString(item.getString("own")), online = online)
             (0 until ballots.length()).fold(group) { acc, i ->
                 acc.put(Sharing.ballot(ballots.getJSONObject(i)))
             }
@@ -35,8 +42,12 @@ internal class GroupStore(directory: String) {
         for (group in shelf.groups) {
             val ballots = JSONArray()
             group.ballots.forEach { ballots.put(Sharing.ballotJson(it)) }
-            groups.put(JSONObject().put("meeting", Sharing.meetingJson(group.meeting))
-                .put("own", group.ownMember.toString()).put("ballots", ballots))
+            val item = JSONObject().put("meeting", Sharing.meetingJson(group.meeting))
+                .put("own", group.ownMember.toString()).put("ballots", ballots)
+            group.online?.let {
+                item.put("online", it.invite.toJson().put("memberKey", it.memberKey).put("organizerKey", it.organizerKey))
+            }
+            groups.put(item)
         }
         val bytes = JSONObject().put("groups", groups)
             .put("active", shelf.active?.toString().orEmpty()).toString().toByteArray(Charsets.UTF_8)

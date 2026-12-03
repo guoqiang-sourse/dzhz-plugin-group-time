@@ -8,14 +8,25 @@ import java.util.UUID
 
 internal object Sharing {
     private const val INVITE = "GT1I."
+    private const val ONLINE_INVITE = "GT3I."
     private const val REPLY = "GT2R."
     private const val LEGACY_REPLY = "GT1R."
     private val encoder = Base64.getUrlEncoder().withoutPadding()
     private val decoder = Base64.getUrlDecoder()
 
-    fun invite(meeting: Meeting) = encode(INVITE, meetingJson(meeting))
+    fun invite(meeting: Meeting, online: OnlineInvite? = null): String =
+        if (online == null) encode(INVITE, meetingJson(meeting))
+        else encode(ONLINE_INVITE, meetingJson(meeting).put("online", online.toJson()))
     fun reply(ballot: Ballot) = encode(REPLY, ballotJson(ballot))
     fun readInvite(text: String) = meeting(decode(text, INVITE))
+
+    fun readGroupInvite(text: String): Pair<Meeting, OnlineInvite?> {
+        require(text.length <= 4096) { "文本过长，请只粘贴这一条分享消息。" }
+        val token = findToken(text, ONLINE_INVITE)
+        if (token == null) return readInvite(text) to null
+        val json = decodeToken(token)
+        return meeting(json) to OnlineInvite.fromJson(json.getJSONObject("online"))
+    }
     fun readReply(text: String) = ballot(decode(text, REPLY, LEGACY_REPLY))
 
     private fun encode(prefix: String, json: JSONObject) =
@@ -23,14 +34,21 @@ internal object Sharing {
 
     private fun decode(text: String, prefix: String, fallback: String = prefix): JSONObject {
         require(text.length <= 4096) { "文本过长，请只粘贴这一条分享消息。" }
-        val prefixes = listOf(prefix, fallback).distinct().joinToString("|") { Regex.escape(it) }
-        val token = Regex("""(?<![A-Za-z0-9_.-])(?:$prefixes)([A-Za-z0-9_-]{8,3000})(?![A-Za-z0-9_-])""").find(text)
+        val token = findToken(text, prefix, fallback)
             ?: throw IllegalArgumentException(if (prefix == INVITE) "没有找到邀请代码。" else "没有找到应答代码。")
-        return try {
-            JSONObject(decoder.decode(token.groupValues[1]).toString(Charsets.UTF_8))
-        } catch (_: Exception) {
-            throw IllegalArgumentException("代码不完整，请重新复制。")
-        }
+        return decodeToken(token)
+    }
+
+    private fun findToken(text: String, vararg prefixes: String): String? {
+        val pattern = prefixes.distinct().joinToString("|") { Regex.escape(it) }
+        return Regex("""(?<![A-Za-z0-9_.-])(?:$pattern)([A-Za-z0-9_-]{8,3000})(?![A-Za-z0-9_-])""")
+            .find(text)?.groupValues?.get(1)
+    }
+
+    private fun decodeToken(token: String): JSONObject = try {
+        JSONObject(decoder.decode(token).toString(Charsets.UTF_8))
+    } catch (_: Exception) {
+        throw IllegalArgumentException("代码不完整，请重新复制。")
     }
 
     fun meetingJson(value: Meeting) = JSONObject()
