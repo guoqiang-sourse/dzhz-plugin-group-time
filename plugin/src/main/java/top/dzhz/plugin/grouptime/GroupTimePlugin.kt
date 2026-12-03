@@ -304,16 +304,13 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
 
     override fun onAction(actionId: String, value: String?) {
         if (syncBusy) return
+        if (updateInput(actionId, value)) {
+            invalidate()
+            return
+        }
         try {
             val current = group
             when {
-                actionId == "name" -> name = value.orEmpty().take(MAX_NAME)
-                actionId == "fromTime" -> fromDraft = value.orEmpty().take(8)
-                actionId == "toTime" -> toDraft = value.orEmpty().take(8)
-                actionId == "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
-                actionId == "start" -> startDraft = value.orEmpty().take(10)
-                actionId == "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
-                actionId == "code" -> code = value.orEmpty().take(4097)
                 actionId == "create" || actionId == "createOnline" -> {
                     require(titleDraft.isNotBlank()) { "请输入小组名称。" }
                     val start = runCatching { LocalDate.parse(startDraft) }.getOrElse {
@@ -457,6 +454,20 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             context.toast("操作未完成，请重试")
         }
         invalidate()
+    }
+
+    private fun updateInput(actionId: String, value: String?): Boolean {
+        when (actionId) {
+            "name" -> name = value.orEmpty().take(MAX_NAME)
+            "fromTime" -> fromDraft = value.orEmpty().take(8)
+            "toTime" -> toDraft = value.orEmpty().take(8)
+            "title" -> titleDraft = value.orEmpty().take(MAX_TITLE)
+            "start" -> startDraft = value.orEmpty().take(10)
+            "days" -> daysDraft = value?.toIntOrNull()?.takeIf { it in listOf(3, 7, 14) } ?: 7
+            "code" -> code = value.orEmpty().take(4097)
+            else -> return false
+        }
+        return true
     }
 
     private fun open(meeting: Meeting, nextTab: Tab, online: OnlineAccess? = null) {
