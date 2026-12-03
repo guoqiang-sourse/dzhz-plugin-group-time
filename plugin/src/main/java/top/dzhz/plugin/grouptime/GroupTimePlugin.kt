@@ -30,6 +30,9 @@ private enum class TimePicker(val label: String, val end: Boolean, val hour: Boo
     val lastHour get() = if (end) 24 else 23
 }
 
+private data class NoticeTarget(val ballot: Ballot, val recipient: NoticeRecipient)
+private data class NoticeDraft(val time: TimeRange, val targets: List<NoticeTarget>, val waiting: Int)
+
 private class GroupPage(private val context: PluginContext) : PluginPage() {
     private val store by lazy { GroupStore(context.dataDir()) }
     private var shelf = Shelf()
@@ -58,6 +61,9 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private var syncBusy = false
     private var received = emptyList<Ballot>()
     private var invalidReplies = 0
+    private var memberNotice: TimeRange? = null
+    private var noticeDraft: NoticeDraft? = null
+    private var selectedRecipients = emptySet<UUID>()
     private val main by lazy { Handler(Looper.getMainLooper()) }
 
     private val visibleGroup: Group?
@@ -89,14 +95,20 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     }
 
     override fun onResume() {
-        if (privacyAccepted && !storageError && tab != Tab.Vote) group?.let(::refreshOnline)
+        if (!privacyAccepted || storageError) return
+        group?.let { current ->
+            if (current.online?.isOrganizer == false) refreshMemberNotice(current)
+            else if (tab != Tab.Vote) refreshOnline(current)
+        }
     }
 
     override fun render(): UiNode {
         if (!privacyAccepted) return privacyNotice()
         if (storageError) return UiEmptyNode("暂时打不开本地小组", "原有数据仍在，请退出页面后重试。")
         val current = visibleGroup ?: return lobby()
-        if (current.online?.isOrganizer == false) return full(column(meetingHeader(current), vote(current)))
+        if (current.online?.isOrganizer == false) {
+            return full(column(meetingHeader(current), noticeInbox(current), vote(current)))
+        }
         return full(column(
             meetingHeader(current),
             full(UiGridNode(3, Tab.entries.map { menu ->
@@ -116,7 +128,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         if (privacyDeclined) {
             caption("你已选择暂不使用。可以返回岱宗盒子，或重新查看隐私说明。")
         } else {
-            caption("插件使用你填写的昵称和空闲时段。在线提交前，应答会在设备上加密，云端保存应答密文，由创组设备解密。组织者能看到你提交的昵称和时段。")
+            caption("插件使用你填写的昵称和空闲时段。在线应答由创组设备解密，组织者能看到你提交的昵称和时段。会议通知也会加密，只有指定成员的设备能读取。")
         },
         if (privacyDeclined) {
             button("重新查看隐私说明", "privacy:review")
@@ -137,6 +149,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                     store.acceptPrivacyConsent()
                     privacyAccepted = true
                     loadGroups()
+                    group?.let(::refreshMemberNotice)
                 } catch (_: Exception) {
                     context.toast("暂时无法保存你的选择，请重试。")
                 }
@@ -352,6 +365,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     ))
 
     private fun results(group: Group): UiNode {
+        noticeDraft?.let { return noticeComposer(group.meeting, it) }
         if (group.ballots.size < 2) return full(card(
             heading("等大家回复"),
             caption("收到两份应答后，这里会列出可以一起开会的时段。"),
@@ -386,6 +400,10 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 UiProgressNode(window.count.toFloat() / count, "${window.count}/$count 人"),
                 if (window.count == count) caption("所有已回复的成员可参加")
                 else caption("可参加：${window.available.joinToString("、") { it.name }}"),
+                if (group.online?.isOrganizer == true) {
+                    val end = window.fromMinute + minimumMinutes
+                    button("选定 ${timeText(window.fromMinute)}–${timeText(end)}", "notice:choose:${window.day}:${window.fromMinute}:$end")
+                } else UiSpacerNode(0),
                 button("复制这个时间", "result:${window.day}:${window.fromMinute}:${window.toMinute}", UiButtonStyle.Tonal),
             )) }.toTypedArray(),
             if (pages > 1) full(UiGridNode(2, listOf(
@@ -394,6 +412,35 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             ))) else UiSpacerNode(0),
         ))
     }
+
+    private fun noticeInbox(group: Group): UiNode {
+        val notice = memberNotice
+        if (notice == null && group.ballots.none { it.member == group.ownMember }) return UiSpacerNode(0)
+        return full(card(
+            heading("组长通知"),
+            if (notice == null) caption("还没有发给你的会议时间。")
+            else UiTextNode(noticeTimeText(group.meeting, notice), UiTextStyle.Title, bold = true),
+            button("刷新通知", "notice:refresh", UiButtonStyle.Plain, !syncBusy),
+        ))
+    }
+
+    private fun noticeComposer(meeting: Meeting, draft: NoticeDraft): UiNode = full(card(*buildList {
+        add(heading("确认会议时间"))
+        add(UiTextNode(noticeTimeText(meeting, draft.time), UiTextStyle.Title, bold = true))
+        if (draft.waiting > 0) add(caption("${draft.waiting} 位已回复成员还需用新版打开小组，才能接收通知。"))
+        if (draft.targets.isEmpty()) add(caption("目前没有可接收通知的成员。"))
+        else {
+            add(button("全选可接收成员", "notice:all", UiButtonStyle.Tonal, !syncBusy))
+            draft.targets.forEach { target ->
+                val ballot = target.ballot
+                val canAttend = ballot.ranges.any { it.day == draft.time.day && it.start <= draft.time.start && it.end >= draft.time.end }
+                add(UiSwitchNode(ballot.name, ballot.member in selectedRecipients, "notice:member:${ballot.member}",
+                    summary = if (canAttend) "该时段有空" else "该时段未填为空闲", enabled = !syncBusy))
+            }
+            add(button("发送通知（${selectedRecipients.size} 人）", "notice:send", enabled = selectedRecipients.isNotEmpty() && !syncBusy))
+        }
+        add(button("返回时间结果", "notice:cancel", UiButtonStyle.Plain, !syncBusy))
+    }.toTypedArray()))
 
     override fun onAction(actionId: String, value: String?) {
         if (!privacyAccepted) {
@@ -460,7 +507,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     }
 
     private fun handleGroupAction(current: Group, actionId: String, value: String?) {
-        if (handleTimePickerAction(actionId, value)) return
+        if (handleTimePickerAction(actionId, value) || handleNoticeAction(current, actionId, value)) return
         when {
             actionId == "home" -> {
                 saveShelf(shelf.copy(active = null))
@@ -481,6 +528,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 code = ""
                 pendingRemove = null
                 pickedMember = null
+                clearNoticeDraft()
                 if (tab != Tab.Vote) refreshOnline(current)
             }
             actionId == "previous" || actionId == "next" -> {
@@ -548,6 +596,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             sync({ OnlineApi.submit(ballot, access) }) {
                 saveGroup(updated)
                 context.toast("应答已加密提交")
+                refreshMemberNotice(updated)
             }
         }
     }
@@ -599,12 +648,81 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         pendingRemove = null
         pendingDelete = null
         clearReceived()
+        group?.let(::refreshMemberNotice)
     }
 
     private fun clearReceived() {
         received = emptyList()
         invalidReplies = 0
         pickedMember = null
+        memberNotice = null
+        clearNoticeDraft()
+    }
+
+    private fun clearNoticeDraft() {
+        noticeDraft = null
+        selectedRecipients = emptySet()
+    }
+
+    private fun handleNoticeAction(group: Group, actionId: String, value: String?): Boolean {
+        if (!actionId.startsWith("notice:")) return false
+        if (actionId == "notice:refresh") {
+            refreshMemberNotice(group)
+            return true
+        }
+        val access = group.online?.takeIf { it.isOrganizer } ?: return true
+        when {
+            actionId.startsWith("notice:choose:") -> {
+                val parts = actionId.removePrefix("notice:choose:").split(':').map(String::toInt)
+                require(parts.size == 3 && parts[0] in 0 until group.meeting.days)
+                prepareNotice(group, TimeRange(parts[0], parts[1], parts[2]), access)
+            }
+            actionId == "notice:all" -> selectedRecipients = noticeDraft?.targets.orEmpty().map { it.ballot.member }.toSet()
+            actionId.startsWith("notice:member:") -> {
+                val member = UUID.fromString(actionId.removePrefix("notice:member:"))
+                if (noticeDraft?.targets.orEmpty().any { it.ballot.member == member }) {
+                    selectedRecipients = if (value == "true") selectedRecipients + member else selectedRecipients - member
+                }
+            }
+            actionId == "notice:send" -> sendNotice(group, access)
+            actionId == "notice:cancel" -> clearNoticeDraft()
+        }
+        return true
+    }
+
+    private fun prepareNotice(group: Group, time: TimeRange, access: OnlineAccess) {
+        val ballots = visibleGroup?.ballots.orEmpty().filterNot { it.member == group.ownMember }
+        sync({ OnlineApi.noticeRecipients(group.meeting.id, access) }) { recipients ->
+            val byMember = recipients.associateBy { it.member }
+            val targets = ballots.mapNotNull { ballot -> byMember[ballot.member]?.let { NoticeTarget(ballot, it) } }
+            selectedRecipients = emptySet()
+            noticeDraft = NoticeDraft(time, targets, ballots.size - targets.size)
+        }
+    }
+
+    private fun sendNotice(group: Group, access: OnlineAccess) {
+        val draft = noticeDraft ?: return
+        val recipients = draft.targets.map { it.recipient }.filter { it.member in selectedRecipients }
+        require(recipients.isNotEmpty()) { "请至少选择一位收件人。" }
+        val id = group.meeting.id
+        sync({ OnlineApi.sendNotice(id, draft.time, recipients, access, OrganizerKeys.privateKey(id)) }) {
+            clearNoticeDraft()
+            context.toast("已向 ${recipients.size} 位成员发送通知")
+        }
+    }
+
+    private fun refreshMemberNotice(group: Group) {
+        if (syncBusy) return
+        val access = group.online?.takeUnless { it.isOrganizer } ?: return
+        if (group.ballots.none { it.member == group.ownMember }) return
+        val registered = if (access.noticeKey != null) access else access.copy(noticeKey = OnlineCrypto.token())
+        try {
+            if (registered != access) saveGroup(group.copy(online = registered))
+        } catch (_: Exception) {
+            context.toast("暂时无法保存通知密钥，请重试。")
+            return
+        }
+        sync({ OnlineApi.readNotice(group.meeting, group.ownMember, registered) }) { memberNotice = it }
     }
 
     private fun deleteLocal(id: UUID) {
@@ -779,6 +897,9 @@ private fun durationText(minutes: Int): String {
         else -> "$hours 小时 $remaining 分钟"
     }
 }
+
+private fun noticeTimeText(meeting: Meeting, time: TimeRange) =
+    "${dateText(meeting.start.plusDays(time.day.toLong()))} ${timeText(time.start)}–${timeText(time.end)}（北京时间）"
 
 private fun dateRange(meeting: Meeting) =
     "${dateText(meeting.start)} – ${dateText(meeting.end)} · 北京时间"

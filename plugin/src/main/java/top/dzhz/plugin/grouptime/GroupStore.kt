@@ -11,7 +11,7 @@ internal data class Shelf(val groups: List<Group> = emptyList(), val active: UUI
 
 internal class GroupStore(directory: String) {
     private val file = AtomicFile(File(directory, "groups-v1.json"))
-    private val privacyConsent = AtomicFile(File(directory, "privacy-consent-v1"))
+    private val privacyConsent = AtomicFile(File(directory, "privacy-consent-v2"))
 
     fun hasPrivacyConsent(): Boolean = try {
         privacyConsent.readFully().contentEquals(byteArrayOf(1))
@@ -33,6 +33,7 @@ internal class GroupStore(directory: String) {
                     OnlineInvite.fromJson(it),
                     it.getString("memberKey"),
                     it.optString("organizerKey").takeIf(String::isNotEmpty),
+                    it.optString("noticeKey").takeIf(String::isNotEmpty),
                 )
             }
             val group = Group(meeting, UUID.fromString(item.getString("own")), online = online)
@@ -54,7 +55,10 @@ internal class GroupStore(directory: String) {
             val item = JSONObject().put("meeting", Sharing.meetingJson(group.meeting))
                 .put("own", group.ownMember.toString()).put("ballots", ballots)
             group.online?.let {
-                item.put("online", it.invite.toJson().put("memberKey", it.memberKey).put("organizerKey", it.organizerKey))
+                item.put("online", it.invite.toJson()
+                    .put("memberKey", it.memberKey)
+                    .put("organizerKey", it.organizerKey)
+                    .put("noticeKey", it.noticeKey))
             }
             groups.put(item)
         }
