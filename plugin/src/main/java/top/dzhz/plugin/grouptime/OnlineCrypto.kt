@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.SecureRandom
@@ -38,6 +39,7 @@ internal data class OnlineAccess(
     val invite: OnlineInvite,
     val memberKey: String,
     val organizerKey: String? = null,
+    val noticeKey: String? = null,
 ) {
     val isOrganizer get() = organizerKey != null
 }
@@ -104,6 +106,43 @@ internal object OnlineCrypto {
         Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))
             updateAAD("grouptime-v1:$meeting:$member".toByteArray(Charsets.UTF_8))
+        }
+
+    fun noticeKey(encoded: String): ByteArray = decoder.decode(encoded).also { require(it.size == 32) }
+
+    fun noticeKeyTag(key: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(key).joinToString("") { "%02x".format(it) }
+
+    fun wrapNoticeKey(key: ByteArray, publicKey: PublicKey): String =
+        encode(Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").apply {
+            init(Cipher.ENCRYPT_MODE, publicKey, oaep)
+        }.doFinal(key))
+
+    fun unwrapNoticeKey(encoded: String, privateKey: PrivateKey): ByteArray =
+        Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding").apply {
+            init(Cipher.DECRYPT_MODE, privateKey, oaep)
+        }.doFinal(decoder.decode(encoded)).also { require(it.size == 32) }
+
+    fun encryptNotice(meeting: UUID, member: UUID, time: TimeRange, key: ByteArray): String {
+        val nonce = randomBytes(NONCE_BYTES)
+        val plain = ByteBuffer.allocate(3 * Int.SIZE_BYTES).putInt(time.day).putInt(time.start).putInt(time.end)
+        val cipher = noticeCipher(Cipher.ENCRYPT_MODE, key, nonce, meeting, member)
+        return encode(nonce + cipher.doFinal(plain.array()))
+    }
+
+    fun decryptNotice(meeting: UUID, member: UUID, encoded: String, key: ByteArray): TimeRange {
+        val bytes = decoder.decode(encoded)
+        require(bytes.size == NONCE_BYTES + TAG_BITS / 8 + 3 * Int.SIZE_BYTES)
+        val nonce = bytes.copyOfRange(0, NONCE_BYTES)
+        val cipher = noticeCipher(Cipher.DECRYPT_MODE, key, nonce, meeting, member)
+        val plain = ByteBuffer.wrap(cipher.doFinal(bytes, NONCE_BYTES, bytes.size - NONCE_BYTES))
+        return TimeRange(plain.int, plain.int, plain.int)
+    }
+
+    private fun noticeCipher(mode: Int, key: ByteArray, nonce: ByteArray, meeting: UUID, member: UUID): Cipher =
+        Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))
+            updateAAD("grouptime-notice-v1:$meeting:$member".toByteArray(Charsets.UTF_8))
         }
 
     private fun randomBytes(size: Int) = ByteArray(size).also(random::nextBytes)

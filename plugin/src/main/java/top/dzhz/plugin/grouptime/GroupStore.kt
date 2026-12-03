@@ -11,7 +11,7 @@ internal data class Shelf(val groups: List<Group> = emptyList(), val active: UUI
 
 internal class GroupStore(directory: String) {
     private val file = AtomicFile(File(directory, "groups-v1.json"))
-    private val privacyConsent = AtomicFile(File(directory, "privacy-consent-v1"))
+    private val privacyConsent = AtomicFile(File(directory, "privacy-consent-v2"))
 
     fun hasPrivacyConsent(): Boolean = try {
         privacyConsent.readFully().contentEquals(byteArrayOf(1))
@@ -33,9 +33,13 @@ internal class GroupStore(directory: String) {
                     OnlineInvite.fromJson(it),
                     it.getString("memberKey"),
                     it.optString("organizerKey").takeIf(String::isNotEmpty),
+                    it.optString("noticeKey").takeIf(String::isNotEmpty),
                 )
             }
-            val group = Group(meeting, UUID.fromString(item.getString("own")), online = online)
+            val sentNotice = item.optJSONArray("sentNotice")?.let {
+                TimeRange(it.getInt(0), it.getInt(1), it.getInt(2)).takeIf { time -> time.day < meeting.days }
+            }
+            val group = Group(meeting, UUID.fromString(item.getString("own")), online = online, sentNotice = sentNotice)
             (0 until ballots.length()).fold(group) { acc, i ->
                 acc.put(Sharing.ballot(ballots.getJSONObject(i)))
             }
@@ -54,8 +58,12 @@ internal class GroupStore(directory: String) {
             val item = JSONObject().put("meeting", Sharing.meetingJson(group.meeting))
                 .put("own", group.ownMember.toString()).put("ballots", ballots)
             group.online?.let {
-                item.put("online", it.invite.toJson().put("memberKey", it.memberKey).put("organizerKey", it.organizerKey))
+                item.put("online", it.invite.toJson()
+                    .put("memberKey", it.memberKey)
+                    .put("organizerKey", it.organizerKey)
+                    .put("noticeKey", it.noticeKey))
             }
+            group.sentNotice?.let { item.put("sentNotice", JSONArray(listOf(it.day, it.start, it.end))) }
             groups.put(item)
         }
         val bytes = JSONObject().put("groups", groups)

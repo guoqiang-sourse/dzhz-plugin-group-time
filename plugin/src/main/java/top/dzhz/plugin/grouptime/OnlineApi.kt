@@ -5,12 +5,16 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.PrivateKey
 import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class OnlineCollection(val ballots: List<Ballot>, val invalid: Int)
 
+internal data class NoticeRecipient(val member: UUID, val keyTag: String, val wrappedKey: String)
+
 internal object OnlineApi {
     private const val ENDPOINT = "https://immediate-pike-d2gzjtcnc53ea8f51.api.tcloudbasegateway.com/v1/rdb/rest/rpc/grouptime_online"
+    private const val NOTICE_ENDPOINT = ENDPOINT + "_notice"
     // CloudBase publishable key grants the anonymous role. It carries no database admin permissions.
     private const val PUBLISHABLE_KEY = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImQ4YmEwNTI3LWU0ZTctNGY3OS04YjRiLTNhMWNmODhjMzkzMCJ9.eyJpc3MiOiJodHRwczovL2ltbWVkaWF0ZS1waWtlLWQyZ3pqdGNuYzUzZWE4ZjUxLmFwLXNoYW5naGFpLnRjYi1hcGkudGVuY2VudGNsb3VkYXBpLmNvbSIsInN1YiI6ImFub24iLCJhdWQiOiJpbW1lZGlhdGUtcGlrZS1kMmd6anRjbmM1M2VhOGY1MSIsImV4cCI6NDA5OTkwODY1NSwiaWF0IjoxNzk2MjI1NDU1LCJub25jZSI6InUyUTBueDJZUmtlRjdaYmZpdl9pZ1EiLCJhdF9oYXNoIjoidTJRMG54MllSa2VGN1piZml2X2lnUSIsIm5hbWUiOiJBbm9ueW1vdXMiLCJzY29wZSI6ImFub255bW91cyIsInByb2plY3RfaWQiOiJpbW1lZGlhdGUtcGlrZS1kMmd6anRjbmM1M2VhOGY1MSIsIm1ldGEiOnsicGxhdGZvcm0iOiJQdWJsaXNoYWJsZUtleSJ9LCJyb2xlIjoiYW5vbiIsImlzX2Fub255bW91cyI6dHJ1ZSwiYXBwX21ldGFkYXRhIjp7InByb3ZpZGVyIjoiYW5vbnltb3VzIiwicHJvdmlkZXJzIjpbImFub255bW91cyJdfSwidXNlcl9tZXRhZGF0YSI6eyJuYW1lIjoiQW5vbnltb3VzIn0sInVzZXJfdHlwZSI6IiIsImNsaWVudF90eXBlIjoiY2xpZW50X3VzZXIiLCJpc19zeXN0ZW1fYWRtaW4iOmZhbHNlfQ.yQRAO6TsPmHhQ2pzXoF13HmEESzV7-MJuFDnlHj5oxtetZon39RpwavWzmZ4Lso2APVH2gUtv8s_DGh0iCHYmZa1VOoikqq-YcV3k4kkIoXCNzNxY-BnlUCjv_eQzX1h141sMdcyQIUgyChJvoRxB4VEYKXHmpLNhCi3qp4k9iboXOdahlNudEs-qHlIPzQkWn46kGMk1N0cljEDq_vIm0yrCC7m-TThnBPZapMz6j9zDxwuuCgyrzSiUuwN-sWcNA3JPO27iXbgM3-WiQOykH7fcGymU47hDDOX2Amo29wCYYwmniO0kR4zvFMuQU7mkIk5T1pxOVqGLyvfrVxO7A"
     private const val MAX_RESPONSE_BYTES = 128 * 1024
@@ -60,15 +64,58 @@ internal object OnlineApi {
         }
     }
 
+    fun readNotice(meeting: Meeting, member: UUID, access: OnlineAccess): TimeRange? {
+        val key = OnlineCrypto.noticeKey(requireNotNull(access.noticeKey))
+        val result = call("read", meeting.id, access.memberKey, NOTICE_ENDPOINT) {
+            put("p_member", member.toString())
+            put("p_key_tag", OnlineCrypto.noticeKeyTag(key))
+            put("p_wrapped_key", OnlineCrypto.wrapNoticeKey(key, OnlineCrypto.readPublicKey(access.invite.publicKey)))
+        }
+        if (result.isNull("ciphertext")) return null
+        return OnlineCrypto.decryptNotice(meeting.id, member, result.getString("ciphertext"), key).also {
+            require(it.day < meeting.days)
+        }
+    }
+
+    fun noticeRecipients(id: UUID, access: OnlineAccess): List<NoticeRecipient> {
+        val entries = call("recipients", id, requireNotNull(access.organizerKey), NOTICE_ENDPOINT)
+            .getJSONArray("recipients")
+        require(entries.length() <= MAX_MEMBERS)
+        return (0 until entries.length()).map { index ->
+            val entry = entries.getJSONObject(index)
+            NoticeRecipient(UUID.fromString(entry.getString("member")), entry.getString("key_tag"), entry.getString("wrapped_key"))
+        }
+    }
+
+    fun sendNotice(
+        id: UUID,
+        time: TimeRange,
+        recipients: List<NoticeRecipient>,
+        access: OnlineAccess,
+        privateKey: PrivateKey,
+    ) {
+        val encrypted = JSONArray()
+        for (recipient in recipients) {
+            val key = OnlineCrypto.unwrapNoticeKey(recipient.wrappedKey, privateKey)
+            require(OnlineCrypto.noticeKeyTag(key) == recipient.keyTag) { "收件人密钥无效，请刷新后重试。" }
+            encrypted.put(JSONObject()
+                .put("member", recipient.member.toString())
+                .put("key_tag", recipient.keyTag)
+                .put("ciphertext", OnlineCrypto.encryptNotice(id, recipient.member, time, key)))
+        }
+        call("send", id, requireNotNull(access.organizerKey), NOTICE_ENDPOINT) { put("p_messages", encrypted) }
+    }
+
     private fun call(
         action: String,
         id: UUID,
         key: String,
+        endpoint: String = ENDPOINT,
         args: JSONObject.() -> Unit = {},
     ): JSONObject {
         val payload = JSONObject().put("p_action", action).put("p_group", id.toString()).put("p_key", key)
             .apply(args).toString().toByteArray(Charsets.UTF_8)
-        val connection = URL(ENDPOINT).openConnection() as HttpURLConnection
+        val connection = URL(endpoint).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
