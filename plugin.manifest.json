@@ -3,9 +3,9 @@
   "id": "top.dzhz.plugin.grouptime",
   "name": "小组约时间",
   "summary": "选空闲，分享应答，在本机找小组共同时间",
-  "version": "1.1.1",
-  "versionCode": 3,
-  "minAppVersionCode": 104,
+  "version": "1.2.0",
+  "versionCode": 4,
+  "minAppVersionCode": 101,
   "author": {
     "name": "guoqiang-sourse",
     "url": "https://github.com/guoqiang-sourse"
