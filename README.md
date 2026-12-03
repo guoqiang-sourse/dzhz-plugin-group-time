@@ -43,7 +43,7 @@ plugin/src/main/java/top/dzhz/plugin/grouptime/
 python3 package.py plugin/build/outputs/apk/debug/plugin-debug.apk
 ```
 
-在岱宗盒子中打开「插件 → 设置 → 从文件安装」，导入签名 ZIP。需要支持 DEX 插件 API v2 的宿主（版本代码至少 104）。安装后可以把「小组约时间」添加到首页。
+在岱宗盒子中打开「插件 → 设置 → 从文件安装」，导入签名 ZIP。需要支持 DEX 插件 API v2 的宿主（版本代码至少 101）。安装后可以把「小组约时间」添加到首页。
 
 更新时沿用原签名私钥，递增 `versionCode`。
 
