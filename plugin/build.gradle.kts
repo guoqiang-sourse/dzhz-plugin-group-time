@@ -14,8 +14,8 @@ android {
         applicationId = "top.dzhz.plugin.grouptime"
         minSdk = 31
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.2.1"
+        versionCode = 7
+        versionName = "1.4.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
@@ -30,4 +30,5 @@ android {
 
 dependencies {
     implementation(project(":plugin-api"))
+    testImplementation("junit:junit:4.13.2")
 }

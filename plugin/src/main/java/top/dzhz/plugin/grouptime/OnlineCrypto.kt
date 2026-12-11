@@ -139,6 +139,26 @@ internal object OnlineCrypto {
         return TimeRange(plain.int, plain.int, plain.int)
     }
 
+    fun encryptAttendance(meeting: UUID, member: UUID, notice: String, answer: AttendanceAnswer, key: ByteArray): String {
+        val nonce = randomBytes(NONCE_BYTES)
+        val cipher = attendanceCipher(Cipher.ENCRYPT_MODE, key, nonce, meeting, member, notice)
+        return encode(nonce + cipher.doFinal(byteArrayOf(answer.wire)))
+    }
+
+    fun decryptAttendance(meeting: UUID, member: UUID, notice: String, encoded: String, key: ByteArray): AttendanceAnswer {
+        val bytes = decoder.decode(encoded)
+        require(bytes.size == NONCE_BYTES + TAG_BITS / 8 + 1)
+        val cipher = attendanceCipher(Cipher.DECRYPT_MODE, key, bytes.copyOfRange(0, NONCE_BYTES), meeting, member, notice)
+        val answer = cipher.doFinal(bytes, NONCE_BYTES, bytes.size - NONCE_BYTES).single()
+        return AttendanceAnswer.entries.first { it.wire == answer }
+    }
+
+    private fun attendanceCipher(mode: Int, key: ByteArray, nonce: ByteArray, meeting: UUID, member: UUID, notice: String): Cipher =
+        Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))
+            updateAAD("grouptime-attendance-v1:$meeting:$member:$notice".toByteArray(Charsets.UTF_8))
+        }
+
     private fun noticeCipher(mode: Int, key: ByteArray, nonce: ByteArray, meeting: UUID, member: UUID): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, nonce))

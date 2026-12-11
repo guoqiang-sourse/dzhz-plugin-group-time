@@ -1,10 +1,12 @@
 package top.dzhz.plugin.grouptime
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.provider.CalendarContract
 import com.xjtu.toolbox.plugin.api.*
 import java.time.LocalDate
 import java.time.ZoneId
@@ -61,7 +63,8 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private var syncBusy = false
     private var received = emptyList<Ballot>()
     private var invalidReplies = 0
-    private var memberNotice: TimeRange? = null
+    private var memberNotice: MemberNotice? = null
+    private var attendance: AttendanceCollection? = null
     private var noticeDraft: NoticeDraft? = null
     private var selectedRecipients = emptySet<UUID>()
     private val main by lazy { Handler(Looper.getMainLooper()) }
@@ -120,8 +123,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
                 Tab.Results -> if (current.online == null) results(current)
                     else full(column(
                         syncControls(),
-                        current.sentNotice?.let { full(card(heading("最近发送的会议时间"), caption(noticeTimeText(current.meeting, it)))) }
-                            ?: UiSpacerNode(0),
+                        attendanceSummary(current),
                         results(current),
                     ))
             },
@@ -133,7 +135,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         if (privacyDeclined) {
             caption("你已选择暂不使用。可以返回岱宗盒子，或重新查看隐私说明。")
         } else {
-            caption("插件使用你填写的昵称和空闲时段。在线应答由创组设备解密，组织者能看到你提交的昵称和时段。会议通知也会加密，只有指定成员的设备能读取。")
+            caption("插件使用你填写的昵称和空闲时段。在线应答由创组设备解密，组织者能看到你提交的昵称和时段。会议通知和出席回复均加密，指定成员和组织者可读取各自对应的内容。")
         },
         if (privacyDeclined) {
             button("重新查看隐私说明", "privacy:review")
@@ -421,15 +423,62 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private fun noticeInbox(group: Group): UiNode {
         val notice = memberNotice
         if (notice == null && group.ballots.none { it.member == group.ownMember }) return UiSpacerNode(0)
-        return full(card(
-            heading("组长通知"),
+        return full(card(*buildList {
+            add(heading("组长通知"))
             when {
-                notice != null -> UiTextNode(noticeTimeText(group.meeting, notice), UiTextStyle.Title, bold = true)
-                syncBusy -> caption("正在查收会议通知…")
-                else -> caption("还没有发给你的会议时间。")
-            },
-            button("刷新通知", "notice:refresh", UiButtonStyle.Plain, !syncBusy),
-        ))
+                notice != null -> {
+                    add(UiTextNode(noticeTimeText(group.meeting, notice.time), UiTextStyle.Title, bold = true))
+                    if (notice.canReply) {
+                        add(caption(notice.reply?.let { "你的回复 · ${it.label}" } ?: "请确认能否参加。"))
+                        add(full(UiGridNode(2, AttendanceAnswer.entries.map { answer ->
+                            button(
+                                answer.label,
+                                "notice:reply:${answer.name}",
+                                if (notice.reply == answer) UiButtonStyle.Filled else UiButtonStyle.Tonal,
+                                !syncBusy && notice.reply != answer,
+                            )
+                        })))
+                    } else {
+                        add(caption("当前服务暂时无法接收出席回复。"))
+                    }
+                    add(button("添加到系统日历", "notice:calendar", UiButtonStyle.Plain, !syncBusy))
+                }
+                syncBusy -> add(caption("正在查收会议通知…"))
+                else -> add(caption("还没有发给你的会议时间。"))
+            }
+            add(button("刷新通知", "notice:refresh", UiButtonStyle.Plain, !syncBusy))
+        }.toTypedArray()))
+    }
+
+    private fun attendanceSummary(current: Group): UiNode {
+        val collected = attendance
+        val rows = collected?.members.orEmpty()
+        val sent = current.sentNotice
+        if (sent == null && rows.isEmpty()) return UiSpacerNode(0)
+        val ballots = current.ballots.associateBy(Ballot::member)
+        return full(card(*buildList {
+            add(heading("会议出席确认"))
+            sent?.let {
+                add(caption("最近发送 · ${noticeTimeText(current.meeting, it)}"))
+                add(button("添加到系统日历", "notice:calendar", UiButtonStyle.Plain, !syncBusy))
+            }
+            if (collected == null) {
+                add(caption("暂时无法读取出席回复，可刷新重试。"))
+            } else {
+                if (collected.invalid > 0) add(caption("${collected.invalid} 条通知或回复无法解密。"))
+                if (rows.isEmpty()) add(caption("暂无可显示的通知。"))
+                rows.groupBy { it.time }.forEach { (time, members) ->
+                    add(caption(noticeTimeText(current.meeting, time)))
+                    val accept = members.count { it.reply == AttendanceAnswer.Accept }
+                    val decline = members.count { it.reply == AttendanceAnswer.Decline }
+                    add(caption("参加 $accept 人 · 不能参加 $decline 人 · 等待回复 ${members.size - accept - decline} 人"))
+                    members.forEach { attendee ->
+                        val name = ballots[attendee.member]?.name ?: "组员"
+                        add(UiTextNode("$name · ${attendee.reply?.label ?: "等待回复"}"))
+                    }
+                }
+            }
+        }.toTypedArray()))
     }
 
     private fun noticeComposer(meeting: Meeting, draft: NoticeDraft): UiNode = full(card(*buildList {
@@ -664,6 +713,7 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         invalidReplies = 0
         pickedMember = null
         memberNotice = null
+        attendance = null
         clearNoticeDraft()
     }
 
@@ -678,7 +728,19 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             refreshMemberNotice(group)
             return true
         }
-        val access = group.online?.takeIf { it.isOrganizer } ?: return true
+        val online = group.online ?: return true
+        if (actionId == "notice:calendar") {
+            val time = if (online.isOrganizer) group.sentNotice else memberNotice?.time
+            time?.let { openCalendar(group.meeting, it) }
+            return true
+        }
+        if (actionId.startsWith("notice:reply:") && !online.isOrganizer) {
+            val answer = AttendanceAnswer.entries.firstOrNull { it.name == actionId.substringAfterLast(':') }
+            val notice = memberNotice?.takeIf { it.canReply }
+            if (answer != null && notice != null) replyToNotice(group, notice, answer, online)
+            return true
+        }
+        val access = online.takeIf { it.isOrganizer } ?: return true
         when {
             actionId.startsWith("notice:choose:") -> {
                 val parts = actionId.removePrefix("notice:choose:").split(':').map(String::toInt)
@@ -713,7 +775,12 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
         val recipients = draft.targets.map { it.recipient }.filter { it.member in selectedRecipients }
         require(recipients.isNotEmpty()) { "请至少选择一位收件人。" }
         val id = group.meeting.id
-        sync({ OnlineApi.sendNotice(id, draft.time, recipients, access, OrganizerKeys.privateKey(id)) }) {
+        sync({
+            val key = OrganizerKeys.privateKey(id)
+            OnlineApi.sendNotice(id, draft.time, recipients, access, key)
+            runCatching { OnlineApi.collectAttendance(group.meeting, access, key) }.getOrNull()
+        }) { collected ->
+            attendance = collected
             clearNoticeDraft()
             val saved = runCatching { saveGroup(group.copy(sentNotice = draft.time)) }.isSuccess
             context.toast(if (saved) "已向 ${recipients.size} 位成员发送通知"
@@ -733,6 +800,36 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
             return
         }
         sync({ OnlineApi.readNotice(group.meeting, group.ownMember, registered) }) { memberNotice = it }
+    }
+
+    private fun replyToNotice(group: Group, notice: MemberNotice, answer: AttendanceAnswer, access: OnlineAccess) {
+        sync({
+            try {
+                OnlineApi.submitAttendance(group.meeting.id, group.ownMember, notice, answer, access)
+                notice.copy(reply = answer) to true
+            } catch (error: OnlineError) {
+                if (error.status != 409) throw error
+                OnlineApi.readNotice(group.meeting, group.ownMember, access) to false
+            }
+        }) { (latest, saved) ->
+            memberNotice = latest
+            context.toast(if (saved) "出席回复已提交" else "会议时间已更新，请重新确认。")
+        }
+    }
+
+    private fun openCalendar(meeting: Meeting, time: TimeRange) {
+        val date = meeting.start.plusDays(time.day.toLong())
+        val startOfDay = date.atStartOfDay(ZoneId.of("Asia/Shanghai"))
+        val event = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+            .putExtra(CalendarContract.Events.TITLE, meeting.title)
+            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startOfDay.plusMinutes(time.start.toLong()).toInstant().toEpochMilli())
+            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startOfDay.plusMinutes(time.end.toLong()).toInstant().toEpochMilli())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.applicationContext.startActivity(event)
+        } catch (_: ActivityNotFoundException) {
+            context.toast("设备上没有支持新建日程的日历应用。")
+        }
     }
 
     private fun deleteLocal(id: UUID) {
@@ -761,7 +858,13 @@ private class GroupPage(private val context: PluginContext) : PluginPage() {
     private fun refreshOnline(group: Group) {
         val access = group.online ?: return
         if (!access.isOrganizer) return
-        sync({ OnlineApi.collect(group.meeting, access, OrganizerKeys.privateKey(group.meeting.id)) }) { result ->
+        sync({
+            val key = OrganizerKeys.privateKey(group.meeting.id)
+            val ballots = OnlineApi.collect(group.meeting, access, key)
+            val replies = runCatching { OnlineApi.collectAttendance(group.meeting, access, key) }.getOrNull()
+            ballots to replies
+        }) { (result, replies) ->
+            attendance = replies
             received = result.ballots
             invalidReplies = result.invalid
             if (pickedMember != group.ownMember && received.none { it.member == pickedMember }) pickedMember = null
